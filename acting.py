@@ -74,6 +74,25 @@ _KNOWN_EMOJI_ITEMS = sorted(
 )
 _KNOWN_TAGS = {item["tag"] for item in ACTING_ITEMS if item["tag"] is not None}
 _EVENT_TAGS = {item["tag"] for item in ACTING_ITEMS if item["kind"] == "event"}
+_NON_SCOPE_TAGS = {
+    item["tag"] for item in ACTING_ITEMS
+    if item["tag"] is not None and item["kind"] in ("delivery", "event")
+}
+
+
+def _angle_known_tag(match: re.Match) -> str | None:
+    """`<soft breathy giggle>` のように、表の話し方・音のタグを < > で書いたものを [ ] の形にする。
+
+    `_ANY_ANGLE_MARKUP` の一致を受け取る。中身のコンマ区切りがすべて表の話し方・音のタグなら
+    開きは `[tag]`、閉じは空文字列を返す。それ以外（囲むタグ7種・表にない語）は None。
+    """
+    body = match.group(2)
+    if not _BRACKET_BODY.fullmatch(body):
+        return None
+    parts = [part.strip().lower() for part in body.split(",")]
+    if not parts or not all(part in _NON_SCOPE_TAGS for part in parts):
+        return None
+    return "" if match.group(1) else f"[{', '.join(parts)}]"
 
 
 def render_tag_list() -> str:
@@ -241,6 +260,12 @@ def sanitize_tags(text: str) -> str:
             continue
         if char == "<":
             match = _ANY_ANGLE_MARKUP.match(text, index)
+            if match:
+                converted = _angle_known_tag(match)
+                if converted is not None:
+                    out.append(converted)
+                    index = match.end()
+                    continue
             if match and len(match.group(0)) <= 30:
                 name = match.group(2).lower()
                 if name in SCOPED_TAGS:
@@ -255,6 +280,8 @@ def sanitize_tags(text: str) -> str:
 def strip_directions(text: str, *, known_only: bool = False) -> str:
     """Remove acting directions while leaving emoji and ordinary text untouched."""
     text = _SCOPE_MARKUP.sub("", text)
+    # < > で書かれた表の話し方・音のタグ（<soft breathy giggle> など）も取り除く
+    text = _ANY_ANGLE_MARKUP.sub(lambda m: "" if _angle_known_tag(m) is not None else m.group(0), text)
 
     def remove_bracket(match: re.Match) -> str:
         if not known_only:

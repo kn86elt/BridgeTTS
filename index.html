@@ -4537,7 +4537,8 @@ const _ACTING_CANDIDATE_RE = /\[[^\]]*\]|<\/?[A-Za-z][^<>]*>/g;
 
 function _isActingTag(text) {
   return /^\[[a-z][a-z ,'-]{0,59}\]$/.test(text)
-    || /^<\/?(?:whisper|emphasis|soft|fast|slow|stress|forceful)>$/i.test(text);
+    || /^<\/?(?:whisper|emphasis|soft|fast|slow|stress|forceful)>$/i.test(text)
+    || /^<\/?[a-z][a-z ,'-]{0,59}>$/.test(text);
 }
 
 function _actingFragment(text) {
@@ -4567,7 +4568,7 @@ function _pendingActingStart(text) {
   const bracket = text.lastIndexOf('[');
   if (bracket >= 0 && /^\[(?:[a-z][a-z ,'-]{0,58})?$/.test(text.slice(bracket))) starts.push(bracket);
   const angle = text.lastIndexOf('<');
-  if (angle >= 0 && /^<\/?[a-z]{0,8}$/.test(text.slice(angle))) starts.push(angle);
+  if (angle >= 0 && /^<\/?(?:[a-z][a-z ,'-]{0,58})?$/.test(text.slice(angle))) starts.push(angle);
   return starts.length ? Math.max(...starts) : -1;
 }
 
