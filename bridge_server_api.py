@@ -30,6 +30,9 @@ import urllib.error as _urllib_err
 
 # --- 設定ファイル ---
 SETTINGS_FILE = "bridge_settings.json"
+VOICE_SOURCE_FILE = "character_voice.json"
+VOICE_SOURCE_MODES = ("auto", "dedicated", "common", "reference")
+VOICE_SOURCE_PROFILES = ("v2", "v3", "v4", "v5")
 TTS_CONFIG_FILE = "tts_config.json"   # TTS詳細設定の外部ファイル
 
 PROMPTS_DIR = "prompts"
@@ -376,6 +379,7 @@ finished_audios_lock = threading.Lock()
 generate_queue: queue.Queue = queue.Queue()
 error_queue = queue.Queue()
 tts_generate_lock = threading.Lock()  # tts_client はスレッドセーフでないため排他制御
+voice_source_lock = threading.Lock()
 
 
 # --- 共通クライアントの保持 ---
@@ -497,7 +501,7 @@ def detect_speaker_embedding_support(client) -> bool:
     try:
         info = client if isinstance(client, dict) else client._info
         if _tts_profile_from_info(info) == "v5":
-            supported = False
+            supported = _v5_param_name(_v5_params(info), "ref_embed") is not None
         else:
             named = info.get("named_endpoints", {})
             run_gen = named.get("/_run_generation", {})
@@ -522,7 +526,7 @@ def _refresh_embedding_support() -> None:
         detected_version = _tts_profile_from_info(info)
         configured = load_settings().get("tts_api_version", "auto")
         new_version = configured if configured in DEFAULT_TTS_CONFIG else detected_version
-        new_support = False if new_version == "v5" else detect_speaker_embedding_support(info)
+        new_support = detect_speaker_embedding_support(info)
         if new_version != tts_api_version and tts_client is not None:
             tts_client = None
         tts_api_version = new_version
@@ -562,9 +566,11 @@ def tts_generator_worker():
         if item is None:
             break
 
-        text, voice_path, embedding_path, req_id = item
+        text, voice_path, embedding_path, embedding_forced, req_id = item
         try:
-            audio_b64 = generate_and_encode_tts(text, voice_path, embedding_path)
+            audio_b64 = generate_and_encode_tts(
+                text, voice_path, embedding_path, embedding_forced=embedding_forced
+            )
         except Exception as e:
             print(f"Worker Error: {e}")
             audio_b64 = None
@@ -636,6 +642,22 @@ def _extract_zip(zip_path: str) -> str:
     return dest
 
 
+def _speaker_embedding_file(directory: str, target: str) -> str | None:
+    """完全一致を優先し、見つからなければ大文字小文字を無視して探す。"""
+    try:
+        candidate = os.path.join(directory, target)
+        if not os.path.exists(candidate):
+            target_lower = target.lower()
+            candidate = next(
+                (os.path.join(directory, name) for name in os.listdir(directory)
+                 if name.lower() == target_lower),
+                None,
+            )
+        return candidate if candidate and os.path.exists(candidate) else None
+    except OSError:
+        return None
+
+
 def _char_from_dir(base: str, directory: str) -> dict | None:
     """
     directory 内に <base>.txt があればキャラクター辞書を返す。
@@ -680,25 +702,22 @@ def _char_from_dir(base: str, directory: str) -> dict | None:
 
     has_voice = active_voice is not None
 
-    # Speaker Embedding: <base>.speaker.safetensors のみを認識（完全一致）
-    # フラット配置では複数キャラが同一ディレクトリを共有するため fallback は使わない
-    embedding_path = None
+    # Speaker Embedding: フラット配置では名前が一致するファイルだけを認識する。
+    embedding_path = _speaker_embedding_file(directory, base + ".speaker.safetensors")
     try:
-        target = base + '.speaker.safetensors'
-        candidate = os.path.join(directory, target)
-        if not os.path.exists(candidate):
-            # 大文字小文字が異なるケースに対応（Windows以外）
-            target_lower = target.lower()
-            candidate = next(
-                (os.path.join(directory, f) for f in os.listdir(directory)
-                 if f.lower() == target_lower),
-                None,
-            )
-        else:
-            candidate = candidate
-        embedding_path = candidate if candidate and os.path.exists(candidate) else None
+        directory_names = os.listdir(directory)
     except OSError:
-        pass
+        directory_names = []
+
+    embedding_paths = {}
+    for profile in ("v4", "v5"):
+        other_character = f"{base}.{profile}.txt".lower()
+        if any(name.lower() == other_character for name in directory_names):
+            embedding_paths[profile] = None
+        else:
+            embedding_paths[profile] = _speaker_embedding_file(
+                directory, f"{base}.{profile}.speaker.safetensors"
+            )
 
     return {
         "name":           base if has_voice else f"{base} (音声なし)",
@@ -709,7 +728,8 @@ def _char_from_dir(base: str, directory: str) -> dict | None:
         "has_voice":      has_voice,
         "has_mp3":        has_mp3,
         "embedding_path": embedding_path,
-        "has_embedding":  embedding_path is not None,
+        "embedding_paths": embedding_paths,
+        "has_embedding":  embedding_path is not None or any(embedding_paths.values()),
     }
 
 
@@ -1282,6 +1302,126 @@ def _memory_key(char_name: str) -> str:
     return name or "unknown"
 
 
+def _load_voice_source_characters() -> dict:
+    if not os.path.exists(VOICE_SOURCE_FILE):
+        return {}
+    try:
+        with open(VOICE_SOURCE_FILE, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+    except Exception as e:
+        print(f"[Voice Source] 設定を読み込めません: {e}")
+        return {}
+    if not isinstance(payload, dict) or payload.get("version") != 1:
+        return {}
+    characters = payload.get("characters")
+    return characters if isinstance(characters, dict) else {}
+
+
+def _voice_source_mode(char_name: str, profile: str) -> str:
+    if profile not in VOICE_SOURCE_PROFILES:
+        return "auto"
+    modes = _load_voice_source_characters().get(_memory_key(char_name))
+    if not isinstance(modes, dict):
+        return "auto"
+    mode = modes.get(profile)
+    return mode if mode in VOICE_SOURCE_MODES else "auto"
+
+
+def _set_voice_source_mode(char_name: str, profile: str, mode: str) -> None:
+    if profile not in VOICE_SOURCE_PROFILES or mode not in VOICE_SOURCE_MODES:
+        raise ValueError("invalid voice source")
+    with voice_source_lock:
+        characters = _load_voice_source_characters()
+        key = _memory_key(char_name)
+        modes = characters.get(key)
+        modes = dict(modes) if isinstance(modes, dict) else {}
+        if mode == "auto":
+            modes.pop(profile, None)
+        else:
+            modes[profile] = mode
+        if modes:
+            characters[key] = modes
+        else:
+            characters.pop(key, None)
+        _vd_write_json_atomic(VOICE_SOURCE_FILE, {"version": 1, "characters": characters})
+
+
+def _voice_source_mode_label(mode: str, profile: str) -> str:
+    return {
+        "dedicated": f"{profile}用の話者ファイル",
+        "common": "共通の話者ファイル",
+        "reference": "参照音声",
+    }.get(mode, "自動")
+
+
+def _voice_source(char: dict | None, profile: str | None = None) -> dict:
+    """キャラクターとAPI形式から、実際に使う声を決める。"""
+    profile = profile or tts_api_version
+    has_voice = bool(char and char.get("has_voice"))
+    mode = _voice_source_mode(char.get("name", ""), profile) if char else "auto"
+    result = {
+        "profile": profile,
+        "mode": mode,
+        "embedding_path": None,
+        "embedding_forced": False,
+        "source": "reference" if has_voice else "none",
+        "warning": None,
+    }
+    if char is None or not tts_supports_embedding:
+        return result
+
+    common = char.get("embedding_path")
+    common = common if common and os.path.isfile(common) else None
+    paths = char.get("embedding_paths") or {}
+    dedicated = paths.get(profile) if isinstance(paths, dict) else None
+    dedicated = dedicated if dedicated and os.path.isfile(dedicated) else None
+    prefer = load_settings().get("prefer_speaker_embedding", True)
+
+    if mode == "dedicated" and dedicated:
+        result["embedding_path"] = dedicated
+        result["embedding_forced"] = True
+    elif mode == "common" and common:
+        result["embedding_path"] = common
+        result["embedding_forced"] = True
+    elif mode == "reference" and has_voice:
+        pass
+    else:
+        result["embedding_path"] = dedicated or common
+        if mode != "auto":
+            result["warning"] = (
+                f"声の指定「{_voice_source_mode_label(mode, profile)}」は今は使えないため、自動で選びます。"
+            )
+
+    embedding_path = result["embedding_path"]
+    if embedding_path and (result["embedding_forced"] or prefer or not has_voice):
+        result["source"] = "dedicated" if embedding_path == dedicated else "common"
+    elif has_voice:
+        result["source"] = "reference"
+    else:
+        result["source"] = "none"
+    return result
+
+
+def _voice_source_options(char: dict, profile: str) -> list[dict]:
+    options = [{"id": "auto", "label": "自動"}]
+    paths = char.get("embedding_paths") or {}
+    dedicated = paths.get(profile) if isinstance(paths, dict) else None
+    if profile in ("v4", "v5") and dedicated and os.path.isfile(dedicated):
+        options.append({
+            "id": "dedicated",
+            "label": f"{profile}用の話者ファイル（{os.path.basename(dedicated)}）",
+        })
+    common = char.get("embedding_path")
+    if common and os.path.isfile(common):
+        options.append({
+            "id": "common",
+            "label": f"共通の話者ファイル（{os.path.basename(common)}）",
+        })
+    if char.get("has_voice"):
+        options.append({"id": "reference", "label": "参照音声"})
+    return options
+
+
 def _memory_path(char_name: str) -> str:
     return os.path.join(MEMORY_DIR, _memory_key(char_name) + ".json")
 
@@ -1715,6 +1855,8 @@ def select_character(req: SelectRequest, request: Request):
             embedding_warning = "APIがSpeaker Embedding非対応です。標準音声を使用します。"
         else:
             embedding_warning = "APIがSpeaker Embedding非対応です。"
+    else:
+        embedding_warning = _voice_source(state.selected)["warning"]
 
     return {"status": "ok", "name": state.selected["name"], "embedding_warning": embedding_warning, **conversation}
 
@@ -1850,7 +1992,7 @@ def _tts_reference_paths(voice_path, *, multiple: bool) -> list[str]:
     return paths if multiple else paths[:1]
 
 
-def generate_and_encode_tts(text, voice_path, embedding_path=None, seed_override=None):
+def generate_and_encode_tts(text, voice_path, embedding_path=None, seed_override=None, embedding_forced=False):
     """TTSを生成してBase64文字列で返す。
     embedding_path が指定されAPIが対応している場合はSpeaker Embeddingを使用する。
     tts_client はスレッドセーフでないため tts_generate_lock で排他制御する。"""
@@ -1862,11 +2004,28 @@ def generate_and_encode_tts(text, voice_path, embedding_path=None, seed_override
         try:
             settings = load_settings()
             ver_key = tts_api_version if tts_api_version in DEFAULT_TTS_CONFIG else "v2"
+            prefer_embedding = settings.get("prefer_speaker_embedding", True)
+            use_embedding = (
+                tts_supports_embedding
+                and embedding_path is not None
+                and (prefer_embedding or voice_path is None or embedding_forced)
+            )
             if ver_key == "v5":
                 ver_cfg = TTS_CONFIG.get("v5", {})
-                multiple_references = _tts_reference_is_multiple(tts)
+                uploaded_embedding = None
+                if use_embedding:
+                    if not os.path.exists(embedding_path):
+                        print(f"[TTS] WARNING: embedding_path が見つかりません: {embedding_path}")
+                        use_embedding = False
+                    else:
+                        uploaded_embedding = _handle_file_with_retry(embedding_path, "embedding")
+                        if uploaded_embedding is None:
+                            print(f"[TTS] WARNING: Embedding読み込み失敗。音声ファイルにフォールバック: {embedding_path}")
+                            use_embedding = False
+
                 uploaded_references = []
-                if voice_path:
+                if not use_embedding and voice_path:
+                    multiple_references = _tts_reference_is_multiple(tts)
                     reference_paths = _tts_reference_paths(voice_path, multiple=multiple_references)
                     if multiple_references and len(reference_paths) > 1 and not settings.get("v4_include_legacy_reference", False):
                         reference_paths = reference_paths[1:]
@@ -1882,9 +2041,9 @@ def generate_and_encode_tts(text, voice_path, embedding_path=None, seed_override
 
                 values = {
                     "text": text,
-                    "speaker_source": "reference" if uploaded_references else "none",
-                    "ref_wavs": uploaded_references if uploaded_references else None,
-                    "ref_embed": None,
+                    "speaker_source": "embedding" if use_embedding else "reference" if uploaded_references else "none",
+                    "ref_wavs": None if use_embedding else uploaded_references if uploaded_references else None,
+                    "ref_embed": uploaded_embedding if use_embedding else None,
                     "num_candidates": 1,
                     "style_caption": ver_cfg.get("style_caption", ""),
                 }
@@ -1909,14 +2068,7 @@ def generate_and_encode_tts(text, voice_path, embedding_path=None, seed_override
                 predict_kwargs = _v5_build_kwargs(_v5_params(tts._info), values)
                 result = tts.predict(**predict_kwargs, api_name="/generate")
             else:
-                prefer_embedding = settings.get("prefer_speaker_embedding", True)
                 # Embeddingを使うか判定: API対応 かつ Embeddingあり かつ (優先設定ON または 音声なし)
-                use_embedding = (
-                    tts_supports_embedding
-                    and embedding_path is not None
-                    and (prefer_embedding or voice_path is None)
-                )
-
                 print(f"[TTS] generate start: use_embedding={use_embedding} voice_path={voice_path!r} text={text[:20]!r}")
                 send_keys = {"v2": _TTS_V2_SEND_KEYS, "v3": _TTS_V3_SEND_KEYS, "v4": _TTS_V4_SEND_KEYS}[ver_key]
                 ver_cfg   = TTS_CONFIG.get(ver_key, {})
@@ -1987,12 +2139,13 @@ def generate_and_encode_tts(text, voice_path, embedding_path=None, seed_override
     return None
 
 
-def enqueue_tts(sentence: str, voice_path: str | list[str] | None, req_id: str, embedding_path=None):
+def enqueue_tts(sentence: str, voice_path: str | list[str] | None, req_id: str,
+                embedding_path=None, embedding_forced=False):
     """キューに積む前に queued カウンターをインクリメントする（必ずペアで使う）"""
     with finished_audios_lock:
         if req_id in finished_audios:
             finished_audios[req_id]["queued"] += 1
-    generate_queue.put((sentence, voice_path, embedding_path, req_id))
+    generate_queue.put((sentence, voice_path, embedding_path, embedding_forced, req_id))
 
 
 # U+FE0F(異体字セレクタ: ⏸️等) / U+200D(ZWJ: 😮‍💨等) を含めて結合絵文字を1かたまりで扱う
@@ -2172,16 +2325,17 @@ def stream_llm_with_tts(messages: list, tts_enabled: bool, memorize_user_text: s
     no_voice_mode: str  = settings.get("no_voice_mode", "off")
     sent_matcher = get_sentence_matcher(settings)
 
-    has_embedding = state.selected.get("has_embedding", False)
+    voice_source = _voice_source(state.selected)
     # TTS使用可否: 音声/Embeddingありキャラ、またはデフォルト音声モードで音声なしキャラ
     tts_available = (
         state.selected.get("has_voice")
-        or (has_embedding and tts_supports_embedding)
+        or voice_source["embedding_path"] is not None
         or no_voice_mode == "default_voice"
     )
     # デフォルト音声モード時は voice_path=None でTTSを呼ぶ
     tts_voice_path = _character_voice_reference(state.selected) if state.selected.get("has_voice") else None
-    tts_embedding_path = state.selected.get("embedding_path") if has_embedding else None
+    tts_embedding_path = voice_source["embedding_path"]
+    tts_embedding_forced = voice_source["embedding_forced"]
 
     full_answer = ""
     llm_buffer = ""
@@ -2209,7 +2363,7 @@ def stream_llm_with_tts(messages: list, tts_enabled: bool, memorize_user_text: s
             combined = "".join(chunk_sentences)
             s = clean_for_tts(combined)
             if len(s) > 1:
-                enqueue_tts(s, tts_voice_path, req_id, tts_embedding_path)
+                enqueue_tts(s, tts_voice_path, req_id, tts_embedding_path, tts_embedding_forced)
                 enqueued_count += 1
 
     try:
@@ -2256,7 +2410,7 @@ def stream_llm_with_tts(messages: list, tts_enabled: bool, memorize_user_text: s
                     pending_sentences = []
                     s = clean_for_tts(combined)
                     if len(s) > 1:
-                        enqueue_tts(s, tts_voice_path, req_id, tts_embedding_path)
+                        enqueue_tts(s, tts_voice_path, req_id, tts_embedding_path, tts_embedding_forced)
                 else:
                     # 残りをバッチサイズで処理（端数は1つにまとめる）
                     while len(pending_sentences) >= tts_batch_size:
@@ -2265,14 +2419,14 @@ def stream_llm_with_tts(messages: list, tts_enabled: bool, memorize_user_text: s
                         combined = "".join(chunk)
                         s = clean_for_tts(combined)
                         if len(s) > 1:
-                            enqueue_tts(s, tts_voice_path, req_id, tts_embedding_path)
+                            enqueue_tts(s, tts_voice_path, req_id, tts_embedding_path, tts_embedding_forced)
                     # 端数
                     if pending_sentences:
                         combined = "".join(pending_sentences)
                         pending_sentences = []
                         s = clean_for_tts(combined)
                         if len(s) > 1:
-                            enqueue_tts(s, tts_voice_path, req_id, tts_embedding_path)
+                            enqueue_tts(s, tts_voice_path, req_id, tts_embedding_path, tts_embedding_forced)
 
         state.memory.append({"role": "assistant", "content": full_answer})
         if memorize_user_text is not None:
@@ -2307,7 +2461,7 @@ def stream_llm_with_tts(messages: list, tts_enabled: bool, memorize_user_text: s
         yield f"data: {json.dumps({'token': friendly})}\n\n"
         # TTS が有効ならフレンドリーメッセージも発声させる
         if tts_enabled and tts_available:
-            enqueue_tts(friendly, tts_voice_path, req_id, tts_embedding_path)
+            enqueue_tts(friendly, tts_voice_path, req_id, tts_embedding_path, tts_embedding_forced)
             yield f"data: {json.dumps({'done': True, 'req_id': req_id, 'error_detail': err_str})}\n\n"
             # finished_audios の解放はポーリング側（audio_poll）に任せる
         else:
@@ -2617,12 +2771,13 @@ def _tts_direct_reserved(req: DirectTTSRequest):
     if not state.selected:
         raise HTTPException(400, "キャラクターが選択されていません")
     voice_path = _character_voice_reference(state.selected)
-    embedding_path = state.selected.get("embedding_path")
+    voice_source = _voice_source(state.selected)
+    embedding_path = voice_source["embedding_path"]
     settings = load_settings()
     no_voice_mode = settings.get("no_voice_mode", "off")
     has_tts_source = (
         voice_path
-        or (embedding_path and tts_supports_embedding)
+        or embedding_path
         or no_voice_mode == "default_voice"
     )
     if not has_tts_source:
@@ -2632,7 +2787,9 @@ def _tts_direct_reserved(req: DirectTTSRequest):
     if not text:
         raise HTTPException(400, "テキストが空です")
 
-    audio_b64 = generate_and_encode_tts(text, voice_path, embedding_path)
+    audio_b64 = generate_and_encode_tts(
+        text, voice_path, embedding_path, embedding_forced=voice_source["embedding_forced"]
+    )
     if audio_b64 is None:
         raise HTTPException(500, "TTS生成に失敗しました")
 
@@ -2789,7 +2946,8 @@ def _capture_game_seed() -> dict:
         del history[:2]
     long_memory = load_memory(state.selected["name"]) if settings.get("memory_enabled", True) else None
     selected = copy.deepcopy(state.selected)
-    has_embedding = bool(selected.get("has_embedding") and tts_supports_embedding)
+    voice_source = _voice_source(selected)
+    has_embedding = bool(voice_source["embedding_path"])
     has_tts = bool(selected.get("has_voice") or has_embedding or settings.get("no_voice_mode") == "default_voice")
     return {
         "character_id": os.path.abspath(selected.get("prompt", selected.get("name", ""))),
@@ -2800,8 +2958,10 @@ def _capture_game_seed() -> dict:
         "memory_enabled": bool(settings.get("memory_enabled", True)),
         "started_context": {"time": time.strftime("%Y-%m-%d %H:%M:%S")},
         "voice": {
-            "voice_path": _character_voice_reference(selected) if selected.get("has_voice") else None,
-            "embedding_path": selected.get("embedding_path") if has_embedding else None,
+            "voice_path": None if voice_source["embedding_forced"] else (
+                _character_voice_reference(selected) if selected.get("has_voice") else None
+            ),
+            "embedding_path": voice_source["embedding_path"] if has_embedding else None,
             "tts_available": has_tts,
         },
     }
@@ -3125,12 +3285,13 @@ def tts_regen(req: TtsRegenRequest):
     if not state.selected:
         raise HTTPException(400, "キャラクターが選択されていません")
     voice_path = _character_voice_reference(state.selected)
-    embedding_path = state.selected.get("embedding_path")
+    voice_source = _voice_source(state.selected)
+    embedding_path = voice_source["embedding_path"]
     settings = load_settings()
     no_voice_mode = settings.get("no_voice_mode", "off")
     has_tts_source = (
         voice_path
-        or (embedding_path and tts_supports_embedding)
+        or embedding_path
         or no_voice_mode == "default_voice"
     )
     if not has_tts_source:
@@ -3157,7 +3318,7 @@ def tts_regen(req: TtsRegenRequest):
         combined = "".join(chunk)
         s = clean_for_tts(combined)
         if len(s) > 1:
-            enqueue_tts(s, voice_path, req_id, embedding_path)
+            enqueue_tts(s, voice_path, req_id, embedding_path, voice_source["embedding_forced"])
 
     if tts_batch_size == 0:
         enqueue_batch(sentences)
@@ -3273,12 +3434,13 @@ def tts_export(req: TtsExportRequest):
     if not state.selected:
         raise HTTPException(400, "キャラクターが選択されていません")
     voice_path = _character_voice_reference(state.selected)
-    embedding_path = state.selected.get("embedding_path")
+    voice_source = _voice_source(state.selected)
+    embedding_path = voice_source["embedding_path"]
     settings = load_settings()
     no_voice_mode = settings.get("no_voice_mode", "off")
     has_tts_source = (
         voice_path
-        or (embedding_path and tts_supports_embedding)
+        or embedding_path
         or no_voice_mode == "default_voice"
     )
     if not has_tts_source:
@@ -3298,7 +3460,9 @@ def tts_export(req: TtsExportRequest):
         s = clean_for_tts(batch_text)
         if len(s) <= 1:
             continue
-        audio_b64 = generate_and_encode_tts(s, voice_path, embedding_path)
+        audio_b64 = generate_and_encode_tts(
+            s, voice_path, embedding_path, embedding_forced=voice_source["embedding_forced"]
+        )
         if audio_b64 is None:
             raise HTTPException(500, "TTS生成に失敗しました")
         wav_bytes_list.append(base64.b64decode(audio_b64))
@@ -4534,6 +4698,16 @@ async def duplicate_character(
             counter += 1
 
     dest_dir = os.path.join(CHAR_DIR, new_name)
+    source_dedicated_paths = {}
+    for profile, path in (char.get("embedding_paths") or {}).items():
+        if profile not in ("v4", "v5") or not path or not os.path.isfile(path):
+            continue
+        if os.path.normcase(os.path.abspath(os.path.dirname(path))) == os.path.normcase(os.path.abspath(src_dir)):
+            source_dedicated_paths[profile] = path
+    source_dedicated_names = {
+        os.path.basename(path).lower(): f"{new_name}.{profile}.speaker.safetensors"
+        for profile, path in source_dedicated_paths.items()
+    }
 
     # ソースフォルダをコピーしてファイル名を新名に揃える
     if os.path.isdir(src_dir) and src_dir != CHAR_DIR:
@@ -4547,6 +4721,8 @@ async def duplicate_character(
             # <base>.speaker.safetensors → <new_name>.speaker.safetensors
             elif stem == base_name + ".speaker" and ext == ".safetensors":
                 os.rename(fpath, os.path.join(dest_dir, new_name + ".speaker.safetensors"))
+            elif fname.lower() in source_dedicated_names:
+                os.rename(fpath, os.path.join(dest_dir, source_dedicated_names[fname.lower()]))
             # <base>.prompt.json → <new_name>.prompt.json
             elif stem == base_name + ".prompt" and ext == ".json":
                 os.rename(fpath, os.path.join(dest_dir, new_name + ".prompt.json"))
@@ -4560,6 +4736,8 @@ async def duplicate_character(
         src_emb = os.path.join(CHAR_DIR, base_name + ".speaker.safetensors")
         if os.path.exists(src_emb):
             shutil.copy2(src_emb, os.path.join(dest_dir, new_name + ".speaker.safetensors"))
+        for profile, src_emb in source_dedicated_paths.items():
+            shutil.copy2(src_emb, os.path.join(dest_dir, f"{new_name}.{profile}.speaker.safetensors"))
         # プロファイル (.prompt.json) もコピー
         src_profile = os.path.join(CHAR_DIR, base_name + ".prompt.json")
         if os.path.exists(src_profile):
@@ -4601,12 +4779,19 @@ async def duplicate_character(
         old_emb = os.path.join(dest_dir, new_name + ".speaker.safetensors")
         if os.path.exists(old_emb):
             os.remove(old_emb)
+        for profile in ("v4", "v5"):
+            dedicated = os.path.join(dest_dir, f"{new_name}.{profile}.speaker.safetensors")
+            if os.path.exists(dedicated):
+                os.remove(dedicated)
         with open(old_emb, "wb") as f:
             f.write(await embedding.read())
     elif copy_embedding.lower() == "false":
-        p = os.path.join(dest_dir, new_name + ".speaker.safetensors")
-        if os.path.exists(p):
-            os.remove(p)
+        for p in (
+            os.path.join(dest_dir, new_name + ".speaker.safetensors"),
+            *(os.path.join(dest_dir, f"{new_name}.{profile}.speaker.safetensors") for profile in ("v4", "v5")),
+        ):
+            if os.path.exists(p):
+                os.remove(p)
 
     # 記憶は複製しない (新しいキャラとして白紙から始める)。設定フラグのみ保存
     set_relationship_enabled(new_name, relationship_enabled.lower() == "true")
@@ -4634,6 +4819,8 @@ def get_character_info(idx: int):
             prompt_text = f.read()
     except Exception:
         pass
+    voice_profile = tts_api_version if tts_api_version in VOICE_SOURCE_PROFILES else "v2"
+    voice_source = _voice_source(char, voice_profile)
     return JSONResponse({
         "name":           char["name"].replace(" (音声なし)", ""),
         "prompt":         prompt_text,
@@ -4645,6 +4832,13 @@ def get_character_info(idx: int):
         "folder":         os.path.basename(os.path.dirname(char["prompt"])),
         "has_embedding":  char.get("has_embedding", False),
         "embedding_file": os.path.basename(char["embedding_path"]) if char.get("embedding_path") else None,
+        "voice_source": {
+            "profile": voice_profile,
+            "supports_embedding": bool(tts_supports_embedding),
+            "mode": voice_source["mode"],
+            "source": voice_source["source"],
+            "options": _voice_source_options(char, voice_profile),
+        },
         "relationship_enabled": bool(load_memory(char["name"]).get("relationship_enabled", False)),
         "sanitize_enabled":     load_memory(char["name"]).get("sanitize_enabled", True) is not False,
         "profile":              (_load_char_profile(char).get("profile") or {}),
@@ -4825,6 +5019,8 @@ async def edit_character(
     image: Optional[UploadFile] = File(None),
     voice: Optional[UploadFile] = File(None),
     embedding: Optional[UploadFile] = File(None),
+    voice_source_profile: str = Form(""),
+    voice_source_mode: str = Form(""),
     relationship_enabled: str = Form("false"),   # "true"=関係性の変化を有効化
     sanitize_enabled: str = Form("true"),        # "true"=プロンプトのサニタイズを適用
     profile_user_address: str = Form(""),        # 重要設定: ユーザーの呼び方
@@ -4835,6 +5031,10 @@ async def edit_character(
     state.chars = get_dynamic_characters()
     if idx < 0 or idx >= len(state.chars):
         raise HTTPException(404)
+
+    if voice_source_profile and voice_source_mode:
+        if voice_source_profile not in VOICE_SOURCE_PROFILES or voice_source_mode not in VOICE_SOURCE_MODES:
+            raise HTTPException(400, "声の指定が不正です")
 
     char = state.chars[idx]
     old_name = char["name"].replace(" (音声なし)", "")
@@ -4883,6 +5083,8 @@ async def edit_character(
          "first_person": profile_first_person,
          "tone": profile_tone},
     )
+    if voice_source_profile and voice_source_mode:
+        _set_voice_source_mode(char["name"], voice_source_profile, voice_source_mode)
 
     return JSONResponse({"status": "ok"})
 

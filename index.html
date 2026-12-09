@@ -1964,6 +1964,11 @@ body.no-bubble-blur .msg-bubble {
           <input type="file" id="ce-embedding-input" accept=".safetensors" style="display:none">
         </div>
       </div>
+      <div class="ce-field" id="ce-voice-source-row" style="display:none">
+        <label class="ce-label" id="ce-voice-source-label"></label>
+        <select class="ce-input" id="ce-voice-source"></select>
+        <div class="ce-file-label" id="ce-voice-source-note" style="white-space:normal; margin-top:4px"></div>
+      </div>
       <div class="ce-field">
         <label class="ce-label">記憶・関係性</label>
         <label class="ce-copy-label">
@@ -6832,6 +6837,10 @@ const $ceVoiceLbl        = document.getElementById('ce-voice-label');
 const $ceVoiceInp        = document.getElementById('ce-voice-input');
 const $ceEmbeddingLbl    = document.getElementById('ce-embedding-label');
 const $ceEmbeddingInp    = document.getElementById('ce-embedding-input');
+const $ceVoiceSourceRow  = document.getElementById('ce-voice-source-row');
+const $ceVoiceSourceLbl  = document.getElementById('ce-voice-source-label');
+const $ceVoiceSourceSel  = document.getElementById('ce-voice-source');
+const $ceVoiceSourceNote = document.getElementById('ce-voice-source-note');
 const $ceMp3Row          = document.getElementById('ce-mp3-row');
 const $ceCopyVoiceRow    = document.getElementById('ce-copy-voice-row');
 const $ceCopyVoice       = document.getElementById('ce-copy-voice');
@@ -6846,6 +6855,24 @@ const $ceMp3Lbl   = document.getElementById('ce-mp3-label');
 const $ceMp3Btn   = document.getElementById('ce-mp3-btn');
 
 let ceMp3Info = null;  // { idx, hasWav } — MP3変換ボタン用の状態
+let ceVoiceSourceProfile = null;
+
+function ceVoiceSourceView(voiceSource, isEdit) {
+  const data = voiceSource && typeof voiceSource === 'object' ? voiceSource : {};
+  const options = Array.isArray(data.options) ? data.options : [];
+  const visible = !!isEdit && data.supports_embedding === true
+    && options.some(option => option.id === 'dedicated' || option.id === 'common');
+  const selected = options.some(option => option.id === data.mode) ? data.mode : 'auto';
+  const sourceOption = options.find(option => option.id === data.source);
+  const sourceName = data.source === 'none' ? 'なし' : (sourceOption ? sourceOption.label : 'なし');
+  return {
+    visible,
+    label: visible ? `${data.profile} 接続時の声の指定` : '',
+    options,
+    selected,
+    note: visible ? `保存済みの設定で使われる声: ${sourceName}` : '',
+  };
+}
 
 document.getElementById('ce-image-btn').addEventListener('click', () => $ceImageInp.click());
 document.getElementById('ce-voice-btn').addEventListener('click', () => $ceVoiceInp.click());
@@ -6913,6 +6940,11 @@ function openCharEditModal(mode, idx = null) {
   $ceImageInp.value     = '';
   $ceVoiceInp.value     = '';
   $ceEmbeddingInp.value = '';
+  $ceVoiceSourceRow.style.display = 'none';
+  $ceVoiceSourceLbl.textContent = '';
+  $ceVoiceSourceSel.replaceChildren();
+  $ceVoiceSourceNote.textContent = '';
+  ceVoiceSourceProfile = null;
   // 複製チェックボックス行は duplicate 時のみ表示
   $ceCopyVoiceRow.style.display  = 'none';
   $ceCopyEmbRow.style.display    = 'none';
@@ -6949,6 +6981,19 @@ function openCharEditModal(mode, idx = null) {
         $ceProfileAddress.value = prof.user_address || '';
         $ceProfilePerson.value  = prof.first_person || '';
         $ceProfileTone.value    = prof.tone || '';
+        const voiceView = ceVoiceSourceView(d.voice_source, true);
+        $ceVoiceSourceRow.style.display = voiceView.visible ? '' : 'none';
+        $ceVoiceSourceLbl.textContent = voiceView.label;
+        $ceVoiceSourceSel.replaceChildren();
+        for (const item of voiceView.options) {
+          const option = document.createElement('option');
+          option.value = item.id;
+          option.textContent = item.label;
+          $ceVoiceSourceSel.appendChild(option);
+        }
+        $ceVoiceSourceSel.value = voiceView.selected;
+        $ceVoiceSourceNote.textContent = voiceView.note;
+        ceVoiceSourceProfile = voiceView.visible ? d.voice_source.profile : null;
         renderCharTuneupStatus(d.tuneup_status);
         _updateMp3Btn(d, idx);
       })
@@ -7032,6 +7077,10 @@ document.getElementById('char-edit-ok').addEventListener('click', async () => {
   fd.append('profile_user_address', $ceProfileAddress.value.trim());
   fd.append('profile_first_person', $ceProfilePerson.value.trim());
   fd.append('profile_tone',         $ceProfileTone.value.trim());
+  if (charEditMode === 'edit' && $ceVoiceSourceRow.style.display !== 'none' && ceVoiceSourceProfile) {
+    fd.append('voice_source_profile', ceVoiceSourceProfile);
+    fd.append('voice_source_mode', $ceVoiceSourceSel.value);
+  }
   if (charEditMode === 'duplicate') {
     fd.append('copy_voice',     $ceCopyVoice.checked     ? 'true' : 'false');
     fd.append('copy_embedding', $ceCopyEmbedding.checked ? 'true' : 'false');
@@ -8445,6 +8494,36 @@ const VD_RANDOM_NO_ARCHETYPE = 0.4;     // キャラクターを付けない割�
 const VD_PITCH = { 1: ['低い', '低い声'], 2: ['やや低め', 'やや低めの声'], 3: ['ふつう', ''], 4: ['やや高め', 'やや高めの声'], 5: ['高い', '高い声'] };
 const VD_SPEED = { 1: ['とてもゆっくり', 'とてもゆっくりと'], 2: ['ゆっくり', 'ゆっくりと'], 3: ['ふつう', ''], 4: ['やや早口', 'やや早口で'], 5: ['早口', '早口で'] };
 const VD_GEN_DEFAULTS = { num_steps: 40, t_schedule_mode: 'linear', sway_coeff: -1, cfg_scale_text: 3, cfg_scale_caption: 4, duration_scale: 1 };
+let vdGenDefaults = VD_GEN_DEFAULTS;
+
+function vdGenDefaultsFrom(status, base) {
+  const result = { ...base };
+  if (!status || status.available !== true || status.profile !== 'v5'
+      || !status.defaults || typeof status.defaults !== 'object') return result;
+  const defaults = status.defaults;
+  const steps = defaults.num_steps;
+  if (steps === '' || steps === null) result.num_steps = null;
+  else if (typeof steps === 'number' && Number.isInteger(steps) && steps >= 1) result.num_steps = steps;
+  else if (typeof steps === 'string' && /^\d+$/.test(steps)) {
+    const parsedSteps = Number(steps);
+    if (Number.isInteger(parsedSteps) && parsedSteps >= 1) result.num_steps = parsedSteps;
+  }
+  if (defaults.t_schedule_mode === 'linear' || defaults.t_schedule_mode === 'sway') {
+    result.t_schedule_mode = defaults.t_schedule_mode;
+  }
+  for (const key of ['sway_coeff', 'cfg_scale_text', 'cfg_scale_caption', 'duration_scale']) {
+    const value = defaults[key];
+    if ((typeof value === 'number' || typeof value === 'string' && value.trim() !== '')
+        && Number.isFinite(Number(value))) result[key] = Number(value);
+  }
+  return result;
+}
+
+function vdSameGeneration(a, b) {
+  const keys = ['num_steps', 't_schedule_mode', 'sway_coeff', 'cfg_scale_text', 'cfg_scale_caption', 'duration_scale'];
+  return !!a && !!b && keys.every(key => a[key] === b[key]);
+}
+
 const VD_MAX_REF_SECONDS = 30;
 const VD_CAPTION_MAX_CHARS = 400;   // サーバー側の VD_CAPTION_MAX_CHARS と同じ
 
@@ -8980,7 +9059,7 @@ function vdUpdateTextCount() {
 }
 
 function vdSetGeneration(g) {
-  const v = Object.assign({}, VD_GEN_DEFAULTS, g || {});
+  const v = Object.assign({}, vdGenDefaults, g || {});
   $vdSteps.value      = v.num_steps == null ? '' : String(v.num_steps);
   $vdSchedule.value   = v.t_schedule_mode === 'sway' ? 'sway' : 'linear';
   $vdSway.value       = String(v.sway_coeff);
@@ -8995,10 +9074,10 @@ function vdGetGeneration() {
   return {
     num_steps:         Number.isFinite(steps) ? steps : null,
     t_schedule_mode:   $vdSchedule.value,
-    sway_coeff:        num($vdSway, VD_GEN_DEFAULTS.sway_coeff),
-    cfg_scale_text:    num($vdCfgText, VD_GEN_DEFAULTS.cfg_scale_text),
-    cfg_scale_caption: num($vdCfgCaption, VD_GEN_DEFAULTS.cfg_scale_caption),
-    duration_scale:    num($vdDuration, VD_GEN_DEFAULTS.duration_scale),
+    sway_coeff:        num($vdSway, vdGenDefaults.sway_coeff),
+    cfg_scale_text:    num($vdCfgText, vdGenDefaults.cfg_scale_text),
+    cfg_scale_caption: num($vdCfgCaption, vdGenDefaults.cfg_scale_caption),
+    duration_scale:    num($vdDuration, vdGenDefaults.duration_scale),
   };
 }
 
@@ -9077,6 +9156,9 @@ async function vdCheckStatus() {
     vdAvailable = !!d.available;
     vdModel = d.model || '';
     if (vdAvailable) {
+      const untouched = vdSameGeneration(vdGetGeneration(), vdGenDefaults);
+      vdGenDefaults = vdGenDefaultsFrom(d, VD_GEN_DEFAULTS);
+      if (untouched) vdSetGeneration(null);
       $vdStatus.className = 'vd-status ok';
       $vdStatus.textContent = `✓ VoiceDesignを利用できます（${d.url}${vdModel ? ' / モデル: ' + vdModel : ''}）`;
     } else {
@@ -9348,7 +9430,7 @@ async function vdPreviewRecipe() {
   if (!recipe) { showErrorToast('プレビューするレシピを選択してください'); return; }
   if (!vdAvailable) { showErrorToast('VoiceDesignを利用できません。接続を確認してください'); return; }
   if (!(recipe.text || '').trim()) { showErrorToast('このレシピにはセリフが保存されていません'); return; }
-  const generation = Object.assign({}, VD_GEN_DEFAULTS, recipe.generation || {});
+  const generation = Object.assign({}, vdGenDefaults, recipe.generation || {});
   vdSetBusy(true);
   $vdRecipePreviewRow.style.display = '';
   $vdRecipePreviewNote.textContent = `「${recipe.name}」を生成中...`;
