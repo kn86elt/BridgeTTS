@@ -4094,15 +4094,29 @@ _vd_recipes_lock = threading.Lock()
 _vd_extras_lock = threading.Lock()
 
 
+def _vd_api_url(refresh: bool = False) -> str:
+    """ボイスデザインで使う接続先。会話用サーバーが v5 なら会話用サーバーをそのまま使う。
+    refresh=True のときは会話用サーバーの形式を /gradio_api/info で確かめ直す（Gradio Client は作らない）。"""
+    if refresh:
+        _refresh_embedding_support()
+    return TTS_API_URL if tts_api_version == "v5" else VD_API_URL
+
+
+def _vd_uses_tts_server(url: str) -> bool:
+    """ボイスデザインの接続先が会話用サーバーと同じか。"""
+    return url.rstrip("/") == TTS_API_URL.rstrip("/")
+
+
 def get_vd_client(refresh: bool = False):
     """VoiceDesign用 Gradio Client を取得する。接続先が変わった場合と refresh 指定時は作り直す。
-    接続できない場合は例外を送出する。"""
+    会話用サーバーが v5 なら会話用サーバーに接続する。接続できない場合は例外を送出する。"""
     global vd_client, vd_client_url
-    if refresh or vd_client is None or vd_client_url != VD_API_URL:
+    url = _vd_api_url()
+    if refresh or vd_client is None or vd_client_url != url:
         vd_client = None
-        print(f"[VoiceDesign] Connecting to {VD_API_URL}...")
-        vd_client = Client(VD_API_URL)
-        vd_client_url = VD_API_URL
+        print(f"[VoiceDesign] Connecting to {url}...")
+        vd_client = Client(url)
+        vd_client_url = url
     return vd_client
 
 
@@ -4186,6 +4200,8 @@ def _vd_wav_seconds(path: str) -> float:
 def voice_design_status():
     """VoiceDesign API が使えるかを返す。画面を開くたびに接続先の定義を取り直す。"""
     global vd_client
+    url = _vd_api_url(refresh=True)
+    shared = _vd_uses_tts_server(url)
     with vd_generate_lock:
         try:
             client = get_vd_client(refresh=True)
@@ -4193,7 +4209,7 @@ def voice_design_status():
             if _tts_profile_from_info(info) == "v5":
                 params = _v5_params(info)
                 if _v5_param_name(params, "voice_caption") is None:
-                    return {"available": False, "url": VD_API_URL,
+                    return {"available": False, "url": url, "uses_tts_server": shared,
                             "reason": "接続先のIrodori-TTS v5にVoice captionの入力が見つかりません。"}
                 model_name = _v5_param_name(params, "checkpoint")
                 model_param = next((p for p in params if p.get("parameter_name") == model_name), {})
@@ -4216,7 +4232,7 @@ def voice_design_status():
                         supports.append(output_key)
                 return {
                     "available": True,
-                    "url": VD_API_URL,
+                    "url": url, "uses_tts_server": shared,
                     "model": str(model_param.get("parameter_default") or ""),
                     "defaults": defaults,
                     "supports": sorted(supports),
@@ -4226,17 +4242,22 @@ def voice_design_status():
         except Exception as e:
             vd_client = None
             print(f"[VoiceDesign] 接続に失敗しました: {e}")
-            return {"available": False, "url": VD_API_URL,
-                    "reason": f"VoiceDesign用サーバーに接続できません（{VD_API_URL}）。"
-                              "VoiceDesign用のIrodori-TTS（v4系は gradio_app_voicedesign.py、v5 は gradio_app.py）が起動しているか、環境設定の接続先を確認してください。"}
+            if shared:
+                reason = (f"会話用のTTSサーバーに接続できません（{url}）。"
+                          "Irodori-TTS v5 の gradio_app.py が起動しているか確認してください。")
+            else:
+                reason = (f"VoiceDesign用サーバーに接続できません（{url}）。"
+                          "VoiceDesign用のIrodori-TTS（v4系は gradio_app_voicedesign.py）が起動しているか、環境設定の接続先を確認してください。")
+            return {"available": False, "url": url, "uses_tts_server": shared, "reason": reason}
     reason = _vd_unavailable_reason(params)
     if reason:
-        return {"available": False, "url": VD_API_URL, "reason": reason}
+        return {"available": False, "url": url, "uses_tts_server": shared, "reason": reason}
     default_keys = ("checkpoint", "num_steps", "t_schedule_mode", "sway_coeff",
                     "cfg_scale_text", "cfg_scale_caption", "duration_scale")
     return {
         "available": True,
-        "url":       VD_API_URL,
+        "url":       url,
+        "uses_tts_server": shared,
         "model":     str(params.get("checkpoint", {}).get("parameter_default") or ""),
         "defaults":  {k: params[k].get("parameter_default") for k in default_keys if k in params},
         "supports":  sorted(k for k in default_keys if k in params),
@@ -4267,7 +4288,7 @@ def voice_design_generate(data: dict = Body(...)):
         except Exception as e:
             vd_client = None
             print(f"[VoiceDesign] 接続に失敗しました: {e}")
-            raise HTTPException(503, f"VoiceDesign用サーバーに接続できません（{VD_API_URL}）")
+            raise HTTPException(503, f"VoiceDesign用サーバーに接続できません（{_vd_api_url()}）")
         info = getattr(vd, "_info", {})
         if _tts_profile_from_info(info) == "v5":
             params = _v5_params(info)
@@ -4372,10 +4393,11 @@ def voice_design_unload():
     """VoiceDesign側のモデルをメモリから解放する（声づくり画面を閉じたときに呼ぶ）。"""
     try:
         with vd_generate_lock:
+            # 会話用サーバーを使っているときは、会話のモデルまで解放しないよう何もしない
+            if _vd_uses_tts_server(_vd_api_url()):
+                return {"ok": True, "skipped": True}
             vd = get_vd_client()
             is_v5 = _tts_profile_from_info(getattr(vd, "_info", {})) == "v5"
-            if is_v5 and VD_API_URL.rstrip("/") == TTS_API_URL.rstrip("/"):
-                return {"ok": True, "skipped": True}
             api_name = "/unload_model" if is_v5 else "/_clear_runtime_cache"
             vd.predict(api_name=api_name)
         print("[VoiceDesign] モデルをアンロードしました")

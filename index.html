@@ -1729,7 +1729,7 @@ body.no-bubble-blur .msg-bubble {
             <span class="api-sep-label">:</span>
             <input class="api-field-input api-port-input" id="ac-vd-port" type="number" min="1" max="65535" placeholder="7861">
           </div>
-          <div style="font-size:12px; color:var(--muted); margin-top:4px">v4系ではIrodori-TTSのgradio_app_voicedesign.pyを起動したポートを指定します。会話用のTTSサーバとは別に起動が必要です。v5では、会話用と同じ gradio_app.py のポートを指定できます。</div>
+          <div style="font-size:12px; color:var(--muted); margin-top:4px">v4系ではIrodori-TTSのgradio_app_voicedesign.pyを起動したポートを指定します。会話用のTTSサーバとは別に起動が必要です。会話用のTTSサーバがv5のときは会話用サーバーをそのまま使うため、この設定は使いません。</div>
         </div>
         <div style="margin-top:10px">
           <div class="api-field-label">Irodori-TTS API形式</div>
@@ -9377,7 +9377,7 @@ async function vdCheckStatus() {
       if (untouched) vdSetGeneration(null);
       await vdUpdateActingPalette(d);
       $vdStatus.className = 'vd-status ok';
-      $vdStatus.textContent = `✓ VoiceDesignを利用できます（${d.url}${vdModel ? ' / モデル: ' + vdModel : ''}）`;
+      $vdStatus.textContent = `✓ VoiceDesignを利用できます（${d.uses_tts_server ? '会話用サーバー ' : ''}${d.url}${vdModel ? ' / モデル: ' + vdModel : ''}）`;
     } else {
       $vdStatus.className = 'vd-status ng';
       $vdStatus.textContent = '✕ ' + (d.reason || 'VoiceDesignを利用できません');
