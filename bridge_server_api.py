@@ -28,6 +28,7 @@ import base64
 import wave
 import urllib.request as _urllib_req
 import urllib.error as _urllib_err
+from concurrent.futures import ThreadPoolExecutor
 
 # --- 設定ファイル ---
 SETTINGS_FILE = "bridge_settings.json"
@@ -80,6 +81,7 @@ DEFAULT_SETTINGS = {
     # ボイスデザイン（VoiceDesign）接続設定（永続化）
     "vd_host":      "localhost",   # VoiceDesign用Gradioアプリのホスト/IP
     "vd_port":      7861,          # VoiceDesign用Gradioアプリのポート（Irodori-TTSの推奨値）
+    "vd_server":    "tts",         # ボイスデザインで使うサーバー "tts"=会話用サーバー（v5のみ） / "vd"=上の接続先
     # 接続の共通設定
     "localhost_as_ipv4": True,     # True=接続先の localhost を 127.0.0.1 に読み替える（IPv6解決による接続の遅れを避ける）
     # 参照音声なしキャラのTTS動作
@@ -4089,17 +4091,74 @@ _VD_FILE_RE    = re.compile(r"[0-9a-z_]{1,48}\.wav")
 
 vd_client = None
 vd_client_url = ""
+vd_server = ""   # 今使っているサーバー（"tts" / "vd"）。画面を開いたときに決める
 vd_generate_lock = threading.Lock()   # Gradio Client はスレッドセーフでないため排他制御
 _vd_recipes_lock = threading.Lock()
 _vd_extras_lock = threading.Lock()
 
 
-def _vd_api_url(refresh: bool = False) -> str:
-    """ボイスデザインで使う接続先。会話用サーバーが v5 なら会話用サーバーをそのまま使う。
-    refresh=True のときは会話用サーバーの形式を /gradio_api/info で確かめ直す（Gradio Client は作らない）。"""
-    if refresh:
+def _vd_current_server() -> str:
+    """ボイスデザインで今使うサーバー。"tts"=会話用サーバー（v5 のときだけ） / "vd"=ボイスデザイン用の接続先。"""
+    if tts_api_version != "v5":
+        return "vd"
+    if _vd_uses_tts_server(VD_API_URL):
+        return "tts"
+    chosen = vd_server or load_settings().get("vd_server", "tts")
+    return "vd" if chosen == "vd" else "tts"
+
+
+def _vd_api_url() -> str:
+    """ボイスデザインで使う接続先の URL。"""
+    return TTS_API_URL if _vd_current_server() == "tts" else VD_API_URL
+
+
+def _vd_fetch_info(url: str) -> dict | None:
+    """接続先の API 定義を読む（Gradio Client は作らない）。つながらなければ None。"""
+    try:
+        with _urllib_req.urlopen(_urllib_req.Request(url.rstrip("/") + "/gradio_api/info"), timeout=3) as resp:
+            info = json.loads(resp.read())
+        return info if isinstance(info, dict) else None
+    except Exception:
+        return None
+
+
+def _vd_connect_error(server: str, url: str) -> str:
+    if server == "tts":
+        return (f"会話用のTTSサーバーに接続できません（{url}）。"
+                "Irodori-TTS v5 の gradio_app.py が起動しているか確認してください。")
+    return (f"VoiceDesign用サーバーに接続できません（{url}）。"
+            "VoiceDesign用のIrodori-TTS（v4系は gradio_app_voicedesign.py）が起動しているか、環境設定の接続先を確認してください。")
+
+
+def _vd_check_servers() -> tuple[list, str, str]:
+    """使えるサーバーを調べる。(サーバーの一覧, 使うサーバー, 使えなかった選択中のサーバー名) を返す。"""
+    same = _vd_uses_tts_server(VD_API_URL)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        tts_future = pool.submit(_vd_fetch_info, TTS_API_URL)
+        vd_future = tts_future if same else pool.submit(_vd_fetch_info, VD_API_URL)
+        tts_info, vd_info = tts_future.result(), vd_future.result()
+    if tts_info is not None:
         _refresh_embedding_support()
-    return TTS_API_URL if tts_api_version == "v5" else VD_API_URL
+
+    candidates = []
+    if tts_api_version == "v5":
+        candidates.append(("tts", "会話用サーバー", TTS_API_URL, tts_info))
+    if not candidates or not same:
+        candidates.append(("vd", "ボイスデザイン用サーバー", VD_API_URL, vd_info))
+    servers = []
+    for server, label, url, info in candidates:
+        described = _vd_describe(info) if info is not None else {"available": False, "reason": _vd_connect_error(server, url)}
+        servers.append({"id": server, "label": label, "url": url, "available": described["available"],
+                        "model": described.get("model", ""), "reason": described.get("reason", "")})
+
+    preferred = load_settings().get("vd_server", "tts")
+    wanted = next((s for s in servers if s["id"] == preferred), None)
+    usable = [s for s in servers if s["available"]]
+    if wanted is not None and wanted["available"]:
+        return servers, wanted["id"], ""
+    if usable:
+        return servers, usable[0]["id"], wanted["label"] if wanted is not None else ""
+    return servers, (wanted or servers[0])["id"], ""
 
 
 def _vd_uses_tts_server(url: str) -> bool:
@@ -4109,7 +4168,7 @@ def _vd_uses_tts_server(url: str) -> bool:
 
 def get_vd_client(refresh: bool = False):
     """VoiceDesign用 Gradio Client を取得する。接続先が変わった場合と refresh 指定時は作り直す。
-    会話用サーバーが v5 なら会話用サーバーに接続する。接続できない場合は例外を送出する。"""
+    会話用サーバーとボイスデザイン用の接続先のうち、使うほうに接続する。接続できない場合は例外を送出する。"""
     global vd_client, vd_client_url
     url = _vd_api_url()
     if refresh or vd_client is None or vd_client_url != url:
@@ -4120,9 +4179,51 @@ def get_vd_client(refresh: bool = False):
     return vd_client
 
 
+def _vd_describe(info: dict) -> dict:
+    """API 定義から、ボイスデザインに使えるか・モデル名・生成設定の既定値をまとめる。"""
+    if _tts_profile_from_info(info) == "v5":
+        params = _v5_params(info)
+        if _v5_param_name(params, "voice_caption") is None:
+            return {"available": False, "reason": "接続先のIrodori-TTS v5にVoice captionの入力が見つかりません。"}
+        by_name = {p.get("parameter_name"): p for p in params if isinstance(p, dict)}
+        mapping = (
+            ("checkpoint", "checkpoint"),
+            ("num_steps", "num_steps"),
+            ("t_schedule_mode", "t_schedule_mode"),
+            ("sway_coeff", "sway_coeff"),
+            ("cfg_scale_text", "cfg_scale_text"),
+            ("cfg_scale_caption", "cfg_scale_voice"),
+            ("duration_scale", "duration_scale"),
+        )
+        defaults = {}
+        for output_key, input_key in mapping:
+            parameter_name = _v5_param_name(params, input_key)
+            if parameter_name:
+                defaults[output_key] = by_name.get(parameter_name, {}).get("parameter_default")
+        return {
+            "available": True,
+            "model":     str(defaults.get("checkpoint") or ""),
+            "defaults":  defaults,
+            "supports":  sorted(defaults),
+            "profile":   "v5",
+        }
+    params = _vd_endpoint_params(info)
+    reason = _vd_unavailable_reason(params)
+    if reason:
+        return {"available": False, "reason": reason}
+    default_keys = ("checkpoint", "num_steps", "t_schedule_mode", "sway_coeff",
+                    "cfg_scale_text", "cfg_scale_caption", "duration_scale")
+    return {
+        "available": True,
+        "model":     str(params.get("checkpoint", {}).get("parameter_default") or ""),
+        "defaults":  {k: params[k].get("parameter_default") for k in default_keys if k in params},
+        "supports":  sorted(k for k in default_keys if k in params),
+    }
+
+
 def _vd_endpoint_params(client) -> dict:
-    """/_run_generation の 引数名 → 定義 の辞書を返す。"""
-    info = getattr(client, "_info", {})
+    """/_run_generation の 引数名 → 定義 の辞書を返す。Gradio Client か API 定義の辞書を受け取る。"""
+    info = client if isinstance(client, dict) else getattr(client, "_info", {})
     endpoint = info.get("named_endpoints", {}).get(VD_ENDPOINT, {}) if isinstance(info, dict) else {}
     params = endpoint.get("parameters", []) if isinstance(endpoint, dict) else []
     return {p.get("parameter_name"): p for p in params if isinstance(p, dict) and p.get("parameter_name")}
@@ -4198,70 +4299,38 @@ def _vd_wav_seconds(path: str) -> float:
 
 @app.get("/voice_design/status")
 def voice_design_status():
-    """VoiceDesign API が使えるかを返す。画面を開くたびに接続先の定義を取り直す。"""
-    global vd_client
-    url = _vd_api_url(refresh=True)
-    shared = _vd_uses_tts_server(url)
+    """VoiceDesign API が使えるかを返す。画面を開くたびに接続先の定義を取り直す。
+    会話用サーバー（v5）とボイスデザイン用の接続先の両方を調べ、使うほうを決める。"""
+    global vd_client, vd_server
+    servers, active, fallback_from = _vd_check_servers()
+    current = next(s for s in servers if s["id"] == active)
+    result = {"server": active, "servers": servers, "fallback_from": fallback_from,
+              "url": current["url"], "uses_tts_server": _vd_uses_tts_server(current["url"])}
     with vd_generate_lock:
+        vd_server = active
+        if not current["available"]:
+            vd_client = None
+            return {**result, "available": False, "reason": current["reason"]}
         try:
-            client = get_vd_client(refresh=True)
-            info = getattr(client, "_info", {})
-            if _tts_profile_from_info(info) == "v5":
-                params = _v5_params(info)
-                if _v5_param_name(params, "voice_caption") is None:
-                    return {"available": False, "url": url, "uses_tts_server": shared,
-                            "reason": "接続先のIrodori-TTS v5にVoice captionの入力が見つかりません。"}
-                model_name = _v5_param_name(params, "checkpoint")
-                model_param = next((p for p in params if p.get("parameter_name") == model_name), {})
-                mapping = (
-                    ("checkpoint", "checkpoint"),
-                    ("num_steps", "num_steps"),
-                    ("t_schedule_mode", "t_schedule_mode"),
-                    ("sway_coeff", "sway_coeff"),
-                    ("cfg_scale_text", "cfg_scale_text"),
-                    ("cfg_scale_caption", "cfg_scale_voice"),
-                    ("duration_scale", "duration_scale"),
-                )
-                defaults = {}
-                supports = []
-                for output_key, input_key in mapping:
-                    parameter_name = _v5_param_name(params, input_key)
-                    if parameter_name:
-                        parameter = next((p for p in params if p.get("parameter_name") == parameter_name), {})
-                        defaults[output_key] = parameter.get("parameter_default")
-                        supports.append(output_key)
-                return {
-                    "available": True,
-                    "url": url, "uses_tts_server": shared,
-                    "model": str(model_param.get("parameter_default") or ""),
-                    "defaults": defaults,
-                    "supports": sorted(supports),
-                    "profile": "v5",
-                }
-            params = _vd_endpoint_params(client)
+            described = _vd_describe(getattr(get_vd_client(refresh=True), "_info", {}))
         except Exception as e:
             vd_client = None
             print(f"[VoiceDesign] 接続に失敗しました: {e}")
-            if shared:
-                reason = (f"会話用のTTSサーバーに接続できません（{url}）。"
-                          "Irodori-TTS v5 の gradio_app.py が起動しているか確認してください。")
-            else:
-                reason = (f"VoiceDesign用サーバーに接続できません（{url}）。"
-                          "VoiceDesign用のIrodori-TTS（v4系は gradio_app_voicedesign.py）が起動しているか、環境設定の接続先を確認してください。")
-            return {"available": False, "url": url, "uses_tts_server": shared, "reason": reason}
-    reason = _vd_unavailable_reason(params)
-    if reason:
-        return {"available": False, "url": url, "uses_tts_server": shared, "reason": reason}
-    default_keys = ("checkpoint", "num_steps", "t_schedule_mode", "sway_coeff",
-                    "cfg_scale_text", "cfg_scale_caption", "duration_scale")
-    return {
-        "available": True,
-        "url":       url,
-        "uses_tts_server": shared,
-        "model":     str(params.get("checkpoint", {}).get("parameter_default") or ""),
-        "defaults":  {k: params[k].get("parameter_default") for k in default_keys if k in params},
-        "supports":  sorted(k for k in default_keys if k in params),
-    }
+            described = {"available": False, "reason": _vd_connect_error(active, current["url"])}
+    return {**result, **described}
+
+
+@app.post("/voice_design/server")
+def voice_design_select_server(data: dict = Body(...)):
+    """ボイスデザインで使うサーバーを選んで設定に保存し、選んだあとの状態を返す。"""
+    server = data.get("server")
+    if server not in ("tts", "vd"):
+        raise HTTPException(400, "サーバーの指定が不正です")
+    with _settings_lock:
+        settings = load_settings()
+        settings["vd_server"] = server
+        save_settings(settings)
+    return voice_design_status()
 
 
 @app.post("/voice_design/generate")
@@ -4270,11 +4339,12 @@ def voice_design_generate(data: dict = Body(...)):
     global vd_client
     text    = str(data.get("text") or "").strip()
     caption = str(data.get("caption") or "").strip()
+    style_caption = str(data.get("style_caption") or "").strip()   # 話し方の説明（v5 の Style caption）
     if not text:
         raise HTTPException(400, "セリフを入力してください")
     if len(text) > VD_TEXT_MAX_CHARS:
         raise HTTPException(400, f"セリフは{VD_TEXT_MAX_CHARS}文字以内にしてください")
-    if len(caption) > VD_CAPTION_MAX_CHARS:
+    if len(caption) > VD_CAPTION_MAX_CHARS or len(style_caption) > VD_CAPTION_MAX_CHARS:
         raise HTTPException(400, f"captionは{VD_CAPTION_MAX_CHARS}文字以内にしてください")
     generation = _vd_generation_settings(data)
     seed = _vd_seed(data.get("seed"))
@@ -4290,19 +4360,25 @@ def voice_design_generate(data: dict = Body(...)):
             print(f"[VoiceDesign] 接続に失敗しました: {e}")
             raise HTTPException(503, f"VoiceDesign用サーバーに接続できません（{_vd_api_url()}）")
         info = getattr(vd, "_info", {})
-        if _tts_profile_from_info(info) == "v5":
+        is_v5 = _tts_profile_from_info(info) == "v5"
+        settings = load_settings()
+        terminators = str(settings.get("tts_split_chars") or "") or DEFAULT_SENTENCE_TERMINATORS
+        # v4 では、v5 用のタグを読み上げないように取り除く
+        prepared_text = acting.ActingSession("v5" if is_v5 else "v4", terminators).prepare(text).strip()
+        if not prepared_text:
+            raise HTTPException(400, "セリフを入力してください")
+        if is_v5:
             params = _v5_params(info)
             if _v5_param_name(params, "voice_caption") is None:
                 raise HTTPException(503, "接続先のIrodori-TTS v5にVoice captionの入力が見つかりません。")
-            settings = load_settings()
-            terminators = str(settings.get("tts_split_chars") or "") or DEFAULT_SENTENCE_TERMINATORS
-            prepared_text = acting.ActingSession("v5", terminators).prepare(text)
-            if not prepared_text:
-                raise HTTPException(400, "セリフを入力してください")
+            voice_caption, v5_style = caption, style_caption
+            if v5_style and _v5_param_name(params, "style_caption") is None:
+                voice_caption, v5_style = caption + style_caption, ""
             values = {
                 "text": prepared_text,
-                "speaker_source": "voice_caption" if caption else "none",
-                "voice_caption": caption,
+                "speaker_source": "voice_caption" if voice_caption else "none",
+                "voice_caption": voice_caption,
+                "style_caption": v5_style,
                 "ref_wavs": None,
                 "ref_embed": None,
                 "num_candidates": 1,
@@ -4327,8 +4403,8 @@ def voice_design_generate(data: dict = Body(...)):
                 raise HTTPException(503, reason)
             steps = generation["num_steps"]
             kwargs = {
-                "text":              text,
-                "caption":           caption,
+                "text":              prepared_text,
+                "caption":           caption + style_caption,
                 "ref_wavs":          [],          # 参照音声は使わない（直接生成のみ）
                 "num_candidates":    1,
                 "seed_raw":          str(seed),
@@ -4373,6 +4449,7 @@ def voice_design_generate(data: dict = Body(...)):
         "url":        f"/voice_design/audio/{session_id}/{filename}",
         "text":       text,
         "caption":    caption,
+        "style_caption": style_caption,
         "generation": generation,
     }
 
@@ -4627,9 +4704,10 @@ def _vd_clean_recipe(data: dict) -> dict:
     if not 1 <= len(name) <= 60:
         raise HTTPException(400, "レシピ名は1〜60文字で入力してください")
     caption = str(data.get("caption") or "").strip()
+    style_caption = str(data.get("style_caption") or "").strip()
     extra_caption = str(data.get("extra_caption") or "").strip()
     text    = str(data.get("text") or "").strip()
-    if (len(caption) > VD_CAPTION_MAX_CHARS or len(extra_caption) > VD_CAPTION_MAX_CHARS
+    if (max(len(caption), len(style_caption), len(extra_caption)) > VD_CAPTION_MAX_CHARS
             or len(text) > VD_TEXT_MAX_CHARS):
         raise HTTPException(400, "captionまたはセリフが長すぎます")
     params = data.get("params")
@@ -4643,7 +4721,9 @@ def _vd_clean_recipe(data: dict) -> dict:
         "name":           name,
         "params":         params,
         "caption":        caption,
+        "style_caption":  style_caption,   # 話し方の説明（v5 で保存したときだけ入る）
         "extra_caption":  extra_caption,
+        "extra_target":   "voice" if data.get("extra_target") == "voice" else "style",
         "text":           text,
         "texts":          texts,
         "text_category":  category if category in VD_TEXT_CATEGORIES else VD_TEXT_DEFAULT_CATEGORY,

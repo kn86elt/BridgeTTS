@@ -1729,7 +1729,7 @@ body.no-bubble-blur .msg-bubble {
             <span class="api-sep-label">:</span>
             <input class="api-field-input api-port-input" id="ac-vd-port" type="number" min="1" max="65535" placeholder="7861">
           </div>
-          <div style="font-size:12px; color:var(--muted); margin-top:4px">v4系ではIrodori-TTSのgradio_app_voicedesign.pyを起動したポートを指定します。会話用のTTSサーバとは別に起動が必要です。会話用のTTSサーバがv5のときは会話用サーバーをそのまま使うため、この設定は使いません。</div>
+          <div style="font-size:12px; color:var(--muted); margin-top:4px">v4系ではIrodori-TTSのgradio_app_voicedesign.pyを起動したポートを指定します。会話用のTTSサーバとは別に起動が必要です。会話用のTTSサーバがv5のときは会話用サーバーを使えるため、起動しなくてもかまいません。両方使えるときは、ボイスデザイン画面で使うほうを選べます。</div>
         </div>
         <div style="margin-top:10px">
           <div class="api-field-label">Irodori-TTS API形式</div>
@@ -2100,6 +2100,10 @@ body.no-bubble-blur .msg-bubble {
           <span class="vd-status" id="vd-status" role="status" style="flex:1">接続を確認中...</span>
           <button type="button" class="ce-file-btn" id="vd-status-retry">再確認</button>
         </div>
+        <div class="vd-row" id="vd-server-row" style="display:none">
+          <label class="vd-param-name" for="vd-server-select">使用するサーバー</label>
+          <select class="ce-input" id="vd-server-select"></select>
+        </div>
       </div>
 
       <div class="ce-field">
@@ -2153,6 +2157,11 @@ body.no-bubble-blur .msg-bubble {
       <div class="ce-field">
         <label class="ce-label" for="vd-extra-caption">追加キャプション（任意）</label>
         <textarea class="ce-textarea" id="vd-extra-caption" maxlength="400" placeholder="メニューにない特徴を書き足せます（例: 語尾を少し伸ばす癖がある。）。最終キャプションの末尾に付きます。"></textarea>
+        <div class="vd-row" id="vd-extra-target-row" style="display:none">
+          <span class="vd-note">追加先</span>
+          <label class="vd-note vd-check" title="感情・速さ・口癖など、話し方の説明に足します"><input type="radio" name="vd-extra-target" value="style" checked>話し方</label>
+          <label class="vd-note vd-check" title="年齢・声質など、声そのものの説明に足します"><input type="radio" name="vd-extra-target" value="voice">声</label>
+        </div>
         <div class="vd-row">
           <select class="ce-input" id="vd-extra-select"></select>
           <button type="button" class="ce-file-btn" id="vd-extra-load" title="選択した追加キャプションを入力欄に入れます">読み込む</button>
@@ -8643,6 +8652,8 @@ const VD_RANDOM_WEIGHTS = {
 const VD_RANDOM_NO_ARCHETYPE = 0.4;     // キャラクターを付けない割合
 const VD_PITCH = { 1: ['低い', '低い声'], 2: ['やや低め', 'やや低めの声'], 3: ['ふつう', ''], 4: ['やや高め', 'やや高めの声'], 5: ['高い', '高い声'] };
 const VD_SPEED = { 1: ['とてもゆっくり', 'とてもゆっくりと'], 2: ['ゆっくり', 'ゆっくりと'], 3: ['ふつう', ''], 4: ['やや早口', 'やや早口で'], 5: ['早口', '早口で'] };
+// v5の声の説明で使う高さの語（「…声。」につながる形）
+const VD_PITCH_TRAIT = { 1: '低い', 2: 'やや低めの', 3: '', 4: 'やや高めの', 5: '高い' };
 const VD_GEN_DEFAULTS = { num_steps: 40, t_schedule_mode: 'linear', sway_coeff: -1, cfg_scale_text: 3, cfg_scale_caption: 4, duration_scale: 1 };
 let vdGenDefaults = VD_GEN_DEFAULTS;
 
@@ -8679,6 +8690,8 @@ const VD_CAPTION_MAX_CHARS = 400;   // サーバー側の VD_CAPTION_MAX_CHARS �
 
 const $vdBackdrop     = document.getElementById('vd-backdrop');
 const $vdStatus       = document.getElementById('vd-status');
+const $vdServerRow    = document.getElementById('vd-server-row');
+const $vdServerSelect = document.getElementById('vd-server-select');
 const $vdRecipeSelect = document.getElementById('vd-recipe-select');
 const $vdRecipeName   = document.getElementById('vd-recipe-name');
 const $vdPitch        = document.getElementById('vd-pitch');
@@ -8688,6 +8701,7 @@ const $vdSpeedValue   = document.getElementById('vd-speed-value');
 const $vdCaption      = document.getElementById('vd-caption');
 const $vdCaptionNote  = document.getElementById('vd-caption-note');
 const $vdExtra        = document.getElementById('vd-extra-caption');
+const $vdExtraTargetRow = document.getElementById('vd-extra-target-row');
 const $vdExtraSelect  = document.getElementById('vd-extra-select');
 const $vdPitchLock    = document.getElementById('vd-pitch-lock');
 const $vdSpeedLock    = document.getElementById('vd-speed-lock');
@@ -8955,6 +8969,10 @@ let vdParams = vdDefaultParams();
 let vdLocks = vdDefaultLocks();
 let vdAvailable = false;
 let vdModel = '';
+let vdProfile = '';            // 接続先の形式（'v5' なら説明文を声と話し方に分ける）
+let vdServer = '';             // 使っているサーバー（'tts'=会話用 / 'vd'=ボイスデザイン用）
+let vdChecking = false;        // 接続の確認・サーバーの切り替え中
+let vdCheckSeq = 0;            // 古い確認結果を捨てるための通し番号
 let vdSessionId = '';
 let vdRecipes = [];
 let vdExtras = [];             // 保存した追加キャプション
@@ -8997,17 +9015,61 @@ function vdBuildCaption(p) {
   return base + vdOptionWord('archetype', p.archetype);
 }
 
+// v5用: 声の持ち主（Voice caption）と話し方（Style caption）に分けて組み立てる。
+// 例: 若い女性の、落ち着いた、やや低めの声。 ／ 近い距離感で、やさしく話している。
+// 囁きは話し方だけに書いても効きにくいため、声のほうにも入れる。
+function vdBuildCaptionParts(p) {
+  const ageWord = vdOptionWord('age', p.age);
+  const genderWord = vdOptionWord('gender', p.gender);
+  const traits = [genderWord ? `${ageWord}${genderWord}の` : ageWord]
+    .concat([p.distance === 'whisper' ? '囁くような' : ''])
+    .concat((p.quality || []).map(v => vdOptionWord('quality', v)))
+    .concat([VD_PITCH_TRAIT[p.pitch] || ''])
+    .filter(Boolean);
+  const manner = [vdOptionWord('distance', p.distance)]
+    .concat((p.tone || []).map(v => vdOptionWord('tone', v)))
+    .concat([(VD_SPEED[p.speed] || VD_SPEED[3])[1]])
+    .filter(Boolean);
+  return {
+    caption: traits.length ? `${traits.join('、')}声。` : '',
+    style: (manner.length ? `${manner.join('、')}話している。` : '') + vdOptionWord('archetype', p.archetype),
+  };
+}
+
+function vdGetExtraTarget() {
+  return document.querySelector('input[name="vd-extra-target"]:checked')?.value === 'voice' ? 'voice' : 'style';
+}
+
+function vdSetExtraTarget(target) {
+  document.querySelectorAll('input[name="vd-extra-target"]').forEach(el => { el.checked = el.value === (target === 'voice' ? 'voice' : 'style'); });
+}
+
 // 最終キャプション = 声の特徴から作った文 + 追加キャプション（画面では直接編集しない）
+// v5 は { caption: 声, style: 話し方 }、v4 は caption だけに全部を入れる。
 function vdCurrentCaption() {
-  return vdBuildCaption(vdParams) + $vdExtra.value.trim();
+  const extra = $vdExtra.value.trim();
+  if (vdProfile !== 'v5') return { caption: vdBuildCaption(vdParams) + extra, style: '' };
+  const parts = vdBuildCaptionParts(vdParams);
+  if (vdGetExtraTarget() === 'voice') parts.caption += extra;
+  else parts.style += extra;
+  return parts;
+}
+
+// 画面表示用: 声と話し方に分かれていれば、見出しを付けて2行にする
+function vdCaptionText(parts) {
+  if (!parts.style) return parts.caption;
+  return `声: ${parts.caption || '（指定なし）'}\n話し方: ${parts.style}`;
 }
 
 function vdUpdateCaption() {
-  const caption = vdCurrentCaption();
-  $vdCaption.textContent = caption || '（声の特徴も追加キャプションも空です。captionなしで生成します）';
-  $vdCaption.classList.toggle('empty', !caption);
-  const over = caption.length > VD_CAPTION_MAX_CHARS;
-  $vdCaptionNote.textContent = `${caption.length} / ${VD_CAPTION_MAX_CHARS}文字`
+  const parts = vdCurrentCaption();
+  const text = vdProfile === 'v5' && parts.caption ? vdCaptionText({ caption: parts.caption, style: parts.style || '（指定なし）' }) : vdCaptionText(parts);
+  $vdCaption.textContent = text || '（声の特徴も追加キャプションも空です。captionなしで生成します）';
+  $vdCaption.classList.toggle('empty', !text);
+  const over = Math.max(parts.caption.length, parts.style.length) > VD_CAPTION_MAX_CHARS;
+  $vdCaptionNote.textContent = (vdProfile === 'v5'
+    ? `声 ${parts.caption.length} / ${VD_CAPTION_MAX_CHARS}文字・話し方 ${parts.style.length} / ${VD_CAPTION_MAX_CHARS}文字`
+    : `${parts.caption.length} / ${VD_CAPTION_MAX_CHARS}文字`)
     + (over ? ' ⚠ 長すぎます。追加キャプションを短くするか、選ぶ特徴を減らしてください' : '');
   $vdCaptionNote.classList.toggle('vd-over', over);
   vdUpdateRecipeNameHint();
@@ -9015,14 +9077,15 @@ function vdUpdateCaption() {
 
 // 最終キャプションが長すぎるときは知らせて false を返す
 function vdCheckCaptionLength() {
-  if (vdCurrentCaption().length <= VD_CAPTION_MAX_CHARS) return true;
+  const parts = vdCurrentCaption();
+  if (Math.max(parts.caption.length, parts.style.length) <= VD_CAPTION_MAX_CHARS) return true;
   showErrorToast(`最終キャプションが${VD_CAPTION_MAX_CHARS}文字を超えています。追加キャプションを短くしてください`);
   return false;
 }
 
 // 候補を作ったときの声の特徴と追加キャプション（「この設定に戻す」用）
 function vdSnapshot() {
-  return { params: JSON.parse(JSON.stringify(vdParams)), extra: $vdExtra.value };
+  return { params: JSON.parse(JSON.stringify(vdParams)), extra: $vdExtra.value, extraTarget: vdGetExtraTarget() };
 }
 
 // レシピ名を声の特徴から作る（例: 若い女性・ツンデレ・やや低め・落ち着いた）。追加キャプションは使わない。
@@ -9051,9 +9114,13 @@ function vdUpdateRecipeNameHint() {
   $vdRecipeName.placeholder = `レシピ名（空欄なら自動: ${vdUniqueRecipeName(vdAutoRecipeName())}）`;
 }
 
+function vdRecipeCaptionText(r) {
+  return vdCaptionText({ caption: r.caption || '', style: r.style_caption || '' }) || '（captionなし）';
+}
+
 function vdUpdateRecipeTitle() {
   const recipe = vdRecipes.find(r => r.id === $vdRecipeSelect.value);
-  $vdRecipeSelect.title = recipe ? (recipe.caption || '（captionなし）') : '';
+  $vdRecipeSelect.title = recipe ? vdRecipeCaptionText(recipe) : '';
 }
 
 function vdRenderParams() {
@@ -9242,6 +9309,7 @@ function vdUpdateButtons() {
   $vdTest.disabled = blocked;
   $vdRecipePreview.disabled = blocked;
   $vdSuggest.disabled = vdSuggesting;
+  $vdServerSelect.disabled = vdBusy || vdChecking;
 }
 
 function vdSetBusy(busy, stoppable = false) {
@@ -9360,33 +9428,83 @@ function vdInit() {
   vdUpdateTextCount();
 }
 
-async function vdCheckStatus() {
+// 使えるサーバーが2つあるときだけ選択欄を出す
+function vdRenderServers(status) {
+  const servers = (status.servers || []).filter(s => s.available);
+  $vdServerRow.style.display = servers.length > 1 ? '' : 'none';
+  $vdServerSelect.replaceChildren(...servers.map(s => {
+    const opt = document.createElement('option');
+    opt.value = s.id;
+    opt.textContent = `${s.label}${s.model ? '（' + s.model.split('/').pop() + '）' : ''}`;
+    opt.title = s.url;
+    return opt;
+  }));
+  $vdServerSelect.value = status.server || '';
+}
+
+// server を渡すと、使うサーバーを切り替えてから状態を確認する
+async function vdCheckStatus(server) {
+  const select = typeof server === 'string';
+  const seq = ++vdCheckSeq;
+  vdChecking = true;
   vdAvailable = false;
   $vdStatus.className = 'vd-status';
   $vdStatus.textContent = '接続を確認中...';
   vdUpdateButtons();
   try {
-    const res = await fetch(`${API}/voice_design/status`);
+    const res = select
+      ? await fetch(`${API}/voice_design/server`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ server }),
+        })
+      : await fetch(`${API}/voice_design/status`);
     const d = await res.json().catch(() => ({}));
+    if (seq !== vdCheckSeq) return;   // あとから始めた確認・切り替えを優先する
     if (!res.ok) throw new Error(d.detail || `通信エラー（HTTP ${res.status}）`);
     vdAvailable = !!d.available;
     vdModel = d.model || '';
+    vdServer = d.server || '';
+    vdRenderServers(d);
     if (vdAvailable) {
+      vdProfile = d.profile || '';
+      $vdExtraTargetRow.style.display = vdProfile === 'v5' ? '' : 'none';
+      vdUpdateCaption();
       const untouched = vdSameGeneration(vdGetGeneration(), vdGenDefaults);
       vdGenDefaults = vdGenDefaultsFrom(d, VD_GEN_DEFAULTS);
       if (untouched) vdSetGeneration(null);
       await vdUpdateActingPalette(d);
       $vdStatus.className = 'vd-status ok';
-      $vdStatus.textContent = `✓ VoiceDesignを利用できます（${d.uses_tts_server ? '会話用サーバー ' : ''}${d.url}${vdModel ? ' / モデル: ' + vdModel : ''}）`;
+      $vdStatus.textContent = `✓ VoiceDesignを利用できます（${d.uses_tts_server ? '会話用サーバー ' : ''}${d.url}${vdModel ? ' / モデル: ' + vdModel : ''}）`
+        + (d.fallback_from ? ` ⚠ 選択中の${d.fallback_from}を利用できないため、こちらを使います` : '');
     } else {
       $vdStatus.className = 'vd-status ng';
       $vdStatus.textContent = '✕ ' + (d.reason || 'VoiceDesignを利用できません');
     }
   } catch (error) {
+    if (seq !== vdCheckSeq) return;
     $vdStatus.className = 'vd-status ng';
     $vdStatus.textContent = '✕ 接続を確認できませんでした: ' + error.message;
   }
+  vdChecking = false;
   vdUpdateButtons();
+}
+
+async function vdChangeServer() {
+  if (vdBusy || vdChecking) return;
+  const server = $vdServerSelect.value;
+  vdCheckSeq += 1;
+  vdChecking = true;
+  vdAvailable = false;
+  $vdStatus.className = 'vd-status';
+  $vdStatus.textContent = 'サーバーを切り替えています...';
+  vdUpdateButtons();
+  if (vdUsedServer) {
+    // 切り替える前のサーバーのモデルを解放する（会話用サーバーならサーバー側で何もしない）
+    vdUsedServer = false;
+    await fetch(`${API}/voice_design/unload`, { method: 'POST' }).catch(() => {});
+  }
+  await vdCheckStatus(server);
 }
 
 // ── 追加キャプションの保存（レシピとは別のライブラリ）──
@@ -9481,7 +9599,7 @@ async function vdLoadRecipes(selectId) {
     const opt = document.createElement('option');
     opt.value = r.id;
     opt.textContent = r.name;
-    opt.title = r.caption || '（captionなし）';
+    opt.title = vdRecipeCaptionText(r);
     $vdRecipeSelect.appendChild(opt);
   });
   if (selectId && vdRecipes.some(r => r.id === selectId)) $vdRecipeSelect.value = selectId;
@@ -9511,6 +9629,7 @@ function vdApplyRecipe(r) {
   } else {
     $vdExtra.value = '';
   }
+  vdSetExtraTarget(r.extra_target);
   // セリフ: 新しいレシピはタブごとに保存されている（保存されたとおりに戻す）。
   // 古いレシピは1本だけなので「語り」に入れ、他のタブは既定のセリフにする。
   if (r.texts && typeof r.texts === 'object') {
@@ -9537,6 +9656,7 @@ async function vdSaveRecipe() {
   const same = typed ? vdRecipes.find(r => r.name === name) : null;
   if (same && !confirm(`レシピ「${name}」を上書きします。よろしいですか？`)) return;
   vdTexts[vdTextCategory] = $vdText.value;
+  const parts = vdCurrentCaption();
   const texts = {};
   VD_TEXT_CATEGORIES.forEach(([key]) => { texts[key] = (vdTexts[key] || '').trim(); });
   try {
@@ -9547,8 +9667,10 @@ async function vdSaveRecipe() {
         id: same ? same.id : '',
         name,
         params: vdParams,
-        caption: vdCurrentCaption(),
+        caption: parts.caption,
+        style_caption: parts.style,
         extra_caption: $vdExtra.value.trim(),
+        extra_target: vdGetExtraTarget(),
         text: $vdText.value.trim(),
         texts,
         text_category: vdTextCategory,
@@ -9581,13 +9703,13 @@ async function vdDeleteRecipe() {
   }
 }
 
-// 候補を1本生成する。失敗したら例外を投げる。
+// 候補を1本生成する。caption は { caption: 声（v4は全部）, style: 話し方 }。失敗したら例外を投げる。
 async function vdRequestGenerate(text, caption, generation, seed, source) {
   const category = vdTextCategory;   // 生成を頼んだ時点のタブ（「この設定に戻す」で同じタブに戻すため）
   const res = await fetch(`${API}/voice_design/generate`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(Object.assign({ session_id: vdSessionId, text, caption, seed }, generation)),
+    body: JSON.stringify(Object.assign({ session_id: vdSessionId, text, caption: caption.caption, style_caption: caption.style, seed }, generation)),
   });
   const d = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(d.detail || `通信エラー（HTTP ${res.status}）`);
@@ -9599,7 +9721,7 @@ async function vdRequestGenerate(text, caption, generation, seed, source) {
 }
 
 function vdInputKey(text, caption, generation) {
-  return JSON.stringify([text, caption, generation]);
+  return JSON.stringify([text, caption, generation, vdServer]);
 }
 
 function vdResultSummary(d) {
@@ -9652,7 +9774,7 @@ async function vdPreviewRecipe() {
   $vdRecipePreviewRow.style.display = '';
   $vdRecipePreviewNote.textContent = `「${recipe.name}」を生成中...`;
   try {
-    const d = await vdRequestGenerate(recipe.text, recipe.caption || '', generation, recipe.seed == null ? null : recipe.seed);
+    const d = await vdRequestGenerate(recipe.text, { caption: recipe.caption || '', style: recipe.style_caption || '' }, generation, recipe.seed == null ? null : recipe.seed);
     vdShowPlayer($vdRecipePreviewRow, $vdRecipePreviewAudio, $vdRecipePreviewNote, d);
     $vdRecipePreviewNote.textContent = `「${recipe.name}」 ${vdResultSummary(d)}`;
   } catch (error) {
@@ -9707,6 +9829,7 @@ function vdAddCandidate(d, container, fromTest) {
       vdParams = JSON.parse(JSON.stringify(d.source.params));
       vdLocks = vdDefaultLocks();
       $vdExtra.value = d.source.extra || '';
+      vdSetExtraTarget(d.source.extraTarget);
     }
     vdTexts[vdTextCategory] = $vdText.value;
     if (VD_TEXT_CATEGORIES.some(([key]) => key === d.category)) vdTextCategory = d.category;
@@ -9799,6 +9922,7 @@ async function vdSuggestText() {
   const current = $vdText.value.trim();
   if (current && current !== vdDefaultText(category)
       && !confirm('今のセリフを、自動生成したセリフで上書きします。よろしいですか？')) return;
+  const parts = vdCurrentCaption();
   const label = $vdSuggest.textContent;
   vdSuggesting = true;
   $vdSuggest.textContent = '生成中...';
@@ -9807,7 +9931,7 @@ async function vdSuggestText() {
     const res = await fetch(`${API}/voice_design/suggest_text`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ caption: vdCurrentCaption().slice(0, VD_CAPTION_MAX_CHARS), category }),
+      body: JSON.stringify({ caption: (parts.caption + parts.style).slice(0, VD_CAPTION_MAX_CHARS), category }),
     });
     const d = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(d.detail || `通信エラー（HTTP ${res.status}）`);
@@ -9830,6 +9954,7 @@ function vdResetInputs() {
   vdParams = vdDefaultParams();
   vdLocks = vdDefaultLocks();
   $vdExtra.value = '';
+  vdSetExtraTarget('style');
   vdTexts = vdDefaultTexts();
   vdTextCategory = VD_TEXT_DEFAULT_CATEGORY;
   $vdText.value = vdTexts[vdTextCategory];
@@ -9929,7 +10054,8 @@ document.getElementById('voice-design-btn').addEventListener('click', openVoiceD
 document.getElementById('vd-close').addEventListener('click', closeVoiceDesignModal);
 document.getElementById('vd-cancel').addEventListener('click', closeVoiceDesignModal);
 document.getElementById('vd-reset').addEventListener('click', vdResetInputs);
-document.getElementById('vd-status-retry').addEventListener('click', vdCheckStatus);
+document.getElementById('vd-status-retry').addEventListener('click', () => vdCheckStatus());
+$vdServerSelect.addEventListener('change', vdChangeServer);
 document.getElementById('vd-recipe-save').addEventListener('click', vdSaveRecipe);
 document.getElementById('vd-recipe-delete').addEventListener('click', vdDeleteRecipe);
 document.getElementById('vd-recipe-load').addEventListener('click', () => {
@@ -9949,6 +10075,7 @@ document.getElementById('vd-clear').addEventListener('click', () => {
 $vdPitch.addEventListener('input', () => { vdParams.pitch = parseInt($vdPitch.value, 10) || 3; vdParamsChanged(); });
 $vdSpeed.addEventListener('input', () => { vdParams.speed = parseInt($vdSpeed.value, 10) || 3; vdParamsChanged(); });
 $vdExtra.addEventListener('input', vdUpdateCaption);
+$vdExtraTargetRow.addEventListener('change', vdUpdateCaption);
 document.getElementById('vd-extra-load').addEventListener('click', vdUseExtra);
 document.getElementById('vd-extra-save').addEventListener('click', vdSaveExtra);
 document.getElementById('vd-extra-delete').addEventListener('click', vdDeleteExtra);
