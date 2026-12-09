@@ -224,6 +224,7 @@ CHAR_DIR         = CHAR_DIR_ENV if CHAR_DIR_ENV else "characters"
 DEFAULT_CHAR_DIR = "characters"                                         # デフォルトフォルダ
 BASE_PROMPT_FILE = os.path.join(PROMPTS_DIR, "base_system_prompt.txt")
 ASSISTANT_PROMPT_FILE = "assistant_system_prompt.txt"                   # アシスタントモード用 (prompts/ 内)
+ASMR_PROMPT_FILE      = os.path.join("acting", "asmr.txt")                  # ASMRモード用 (prompts/ 内)
 MAX_HISTORY     = 10
 WINDOW_WIDTH    = 300
 
@@ -826,6 +827,7 @@ class AppState:
         self.mem_pending:    list  = []    # 記憶抽出待ちの発言 (人間の入力とその応答のみ)
         self.mem_user_turns: int   = 0     # mem_pending 内のユーザー発言数
         self.session_ctx:    dict  = {}    # 会話開始時の状況 (前回からの経過など)
+        self.asmr_mode:      bool  = False # ASMRモード（v5のみ・保存しない）
 
 state = AppState()
 
@@ -1069,6 +1071,20 @@ def _acting_format(settings: dict) -> str:
     return "tags" if profile == "v5" and settings.get("acting_style", "tags") != "emoji" else "emoji"
 
 
+def _asmr_available(settings: dict) -> bool:
+    """ASMRモードを使える接続先（v5）か。接続はしない。"""
+    configured = settings.get("tts_api_version", "auto")
+    profile = configured if configured in DEFAULT_TTS_CONFIG else tts_api_version
+    return profile == "v5"
+
+
+def _asmr_enabled(settings: dict) -> bool:
+    """ASMRモードが有効か。接続先が v5 でなくなっていたら OFF に戻す。"""
+    if state.asmr_mode and not _asmr_available(settings):
+        state.asmr_mode = False
+    return state.asmr_mode
+
+
 def _inject_acting_directions(text: str, settings: dict) -> str:
     """プロンプトの差し込み記号を選択中の演技指定節に置き換える。"""
     format_name = _acting_format(settings)
@@ -1096,12 +1112,13 @@ def _rebuild_system_message(settings: dict) -> None:
     state.memory[0] = {"role": "system", "content": _build_system_prompt("", char_setting, settings)}
 
 
-def _acting_session() -> acting.ActingSession:
-    """今の接続先に合わせた、1回の応答ぶんの演技指定の処理。"""
+def _acting_session(asmr: bool = False) -> acting.ActingSession:
+    """今の接続先に合わせた、1回の応答ぶんの演技指定の処理。
+    asmr=True の呼び出し元では、ASMRモードが有効なら囁き声で生成する。"""
     get_tts_client()
     settings = load_settings()
     terminators = str(settings.get("tts_split_chars") or "") or DEFAULT_SENTENCE_TERMINATORS
-    return acting.ActingSession(tts_api_version, terminators)
+    return acting.ActingSession(tts_api_version, terminators, whisper=asmr and _asmr_enabled(settings))
 
 
 def _build_system_prompt(base_prompt: str, char_setting: str, settings: dict) -> str:
@@ -1122,6 +1139,11 @@ def _build_system_prompt(base_prompt: str, char_setting: str, settings: dict) ->
             parts.append(sys_text)
         if char_setting:
             parts.append(char_setting)
+
+    if _asmr_enabled(settings):
+        asmr_text = _read_file_prompt(ASMR_PROMPT_FILE)
+        if asmr_text:
+            parts.append(asmr_text)
 
     return "\n\n".join(parts)
 
@@ -1953,6 +1975,31 @@ def set_assistant_mode(req: AssistantModeRequest):
     return {"status": "ok", "enabled": enabled, "prompt_missing": prompt_missing}
 
 
+class AsmrModeRequest(BaseModel):
+    enabled: bool
+
+
+@app.get("/asmr_mode")
+def get_asmr_mode():
+    """ASMRモードの状態と、今の接続先で使えるかを返す（TTS サーバーには接続しない）。"""
+    settings = load_settings()
+    return {"enabled": _asmr_enabled(settings), "available": _asmr_available(settings)}
+
+
+@app.post("/asmr_mode")
+def set_asmr_mode(req: AsmrModeRequest):
+    """ASMRモードを切り替える。設定には保存しない（アプリを起動し直すと OFF）。
+    キャラクター選択中なら system メッセージだけを差し替え、会話履歴は保持する。"""
+    settings = load_settings()
+    enabled = bool(req.enabled)
+    if enabled and not _asmr_available(settings):
+        raise HTTPException(400, "ASMRモードは Irodori-TTS v5 の接続先でだけ使えます")
+    state.asmr_mode = enabled
+    _rebuild_system_message(settings)
+    prompt_missing = enabled and not _read_file_prompt(ASMR_PROMPT_FILE)
+    return {"status": "ok", "enabled": enabled, "prompt_missing": prompt_missing}
+
+
 @app.get("/status")
 async def get_status():
     is_processing = not generate_queue.empty()
@@ -2390,7 +2437,7 @@ def stream_llm_with_tts(messages: list, tts_enabled: bool, memorize_user_text: s
     tts_embedding_forced = voice_source["embedding_forced"]
     # 演技指定の処理は TTS サーバーへの接続を伴うため、TTS を使うときだけ作る
     # （TTS オフのときに停止中のサーバーへ毎回接続を試みて応答が遅れるのを防ぐ）
-    session = _acting_session() if tts_enabled and tts_available else None
+    session = _acting_session(asmr=True) if tts_enabled and tts_available else None
     tag_aware = tts_api_version == "v5"
     sent_matcher = get_sentence_matcher(settings, tag_aware=tag_aware)
 
@@ -2846,7 +2893,7 @@ def _tts_direct_reserved(req: DirectTTSRequest):
         raise HTTPException(400, "音声ファイルが設定されていません")
 
     text = clean_for_tts(req.text.strip())
-    text = _acting_session().prepare(text)
+    text = _acting_session(asmr=True).prepare(text)
     if not text:
         raise HTTPException(400, "テキストが空です")
 
@@ -3386,7 +3433,7 @@ def tts_regen(req: TtsRegenRequest):
 
     settings = load_settings()
     tts_batch_size: int = settings.get("tts_batch_size", 0)
-    session = _acting_session()
+    session = _acting_session(asmr=True)
 
     req_id = f"regen_{int(time.time() * 1000)}"
     with finished_audios_lock:
@@ -3537,7 +3584,7 @@ def tts_export(req: TtsExportRequest):
 
     settings      = load_settings()
     tts_batch_size = settings.get("tts_batch_size", 0)
-    session = _acting_session()
+    session = _acting_session(asmr=True)
 
     # バッチ分割して各バッチをTTS生成
     batches = _split_into_batches(text, tts_batch_size)

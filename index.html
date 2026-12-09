@@ -1575,6 +1575,13 @@ body.no-bubble-blur .msg-bubble {
 #assistant-mode-badge.active { display: inline-flex; }
 /* ゲームモード中はゲームモードのバッジだけを表示する */
 #game-mode-badge.active ~ #assistant-mode-badge { display: none; }
+#asmr-mode-badge {
+  display: none; flex: 0 0 auto; align-self: center;
+  color: var(--accent2); font-size: 10px; letter-spacing: .06em;
+  border: 1px solid var(--border); border-radius: 999px; padding: 3px 7px;
+}
+#asmr-mode-badge.active { display: inline-flex; }
+#game-mode-badge.active ~ #asmr-mode-badge { display: none; }
 .game-storage-dialog { width: 520px; max-width: calc(100vw - 32px); max-height: 80vh; margin: auto; padding: 0; border: 1px solid var(--border); border-radius: 14px; background: var(--body-gradient); color: var(--text); }
 .game-storage-dialog::backdrop { background: rgba(0, 0, 0, .45); }
 .game-storage-dialog .log-modal-header { display: flex; align-items: center; justify-content: space-between; color: var(--text); }
@@ -2431,6 +2438,7 @@ body.no-bubble-blur .msg-bubble {
     </div>
     <span id="game-mode-badge" aria-hidden="true">ゲームモード</span>
     <span id="assistant-mode-badge" aria-hidden="true">アシスタント</span>
+    <span id="asmr-mode-badge" aria-hidden="true">ASMR</span>
     <textarea id="user-input" placeholder="メッセージを入力... (Enter で送信)" rows="1"></textarea>
     <button id="log-menu-btn" title="ログメニュー">&#8230;</button>
     <button id="send-btn" disabled title="送信">&#10148;</button>
@@ -2714,6 +2722,8 @@ let _sysAutoReplyPrompt = '';      // sys-modal 開閉時のプロンプトキ�
 let _syntheticSend      = false;   // true=自動応答由来の送信 (記憶に反映しない)
 let privateMode         = false;   // プライベートモード: この会話を記憶に追加しない
 let assistantMode       = false;   // アシスタントモード: キャラの人格・口調のままアシスタントとして応答
+let asmrMode            = false;   // ASMRモード: 常に囁き声で話す（v5のみ・サーバーのメモリにだけ持つ）
+let asmrAvailable       = false;   // 今の接続先で ASMRモードを使えるか（v5）
 let pageId              = (crypto.randomUUID ? crypto.randomUUID() : `page_${Date.now()}_${Math.random().toString(16).slice(2)}`);
 let conversationEpoch   = '';
 let normalRevision      = 0;
@@ -2755,6 +2765,7 @@ const $input     = document.getElementById('user-input');
 const $sendBtn   = document.getElementById('send-btn');
 const $gameModeBadge = document.getElementById('game-mode-badge');
 const $assistantModeBadge = document.getElementById('assistant-mode-badge');
+const $asmrModeBadge = document.getElementById('asmr-mode-badge');
 const $statusDot = document.getElementById('status-dot');
 const $statusTxt = document.getElementById('status-text');
 const $ttsInd    = document.getElementById('tts-indicator');
@@ -2869,6 +2880,7 @@ async function loadSettings() {
     if (!res.ok) return;
     const s = await res.json();
     applySettings(s);
+    refreshAsmrMode();
   } catch(e) { console.warn('Failed to load settings:', e); }
 }
 
@@ -4019,6 +4031,12 @@ $logMenuBtn.addEventListener('click', e => {
       disabled: gameVisible(), disabledHint: 'ゲームモードを解除してから使用',
       tooltip: 'キャラクターの性格・口調のまま、質問や依頼にアシスタントとして答えます（次回起動時も維持されます）',
       action: toggleAssistantMode },
+    { label: (asmrMode ? '✓ ' : '　') + 'ASMRモード',
+      role: 'menuitemcheckbox', checked: asmrMode,
+      disabled: gameVisible() || (!asmrMode && !asmrAvailable),
+      disabledHint: gameVisible() ? 'ゲームモードを解除してから使用' : 'Irodori-TTS v5 の接続先でだけ使えます（キャラクターを選ぶと接続先を確認します）',
+      tooltip: '耳元で囁く声で話します（Irodori-TTS v5 のみ。参照音声やEmbeddingの声によっては囁きになりにくいことがあります。アプリを起動し直すと OFF に戻ります）',
+      action: toggleAsmrMode },
     { label: ((gameView?.status === 'active' || gameView?.status === 'suspended' || gameVisible()) ? '✓ ' : '　') + 'ゲームモード（実験的）',
       role: 'menuitemcheckbox', checked: gameView?.status === 'active' || gameView?.status === 'suspended' || gameVisible(),
       disabled: !['off', 'active'].includes(gameUiPhase),
@@ -4456,6 +4474,8 @@ async function selectCharacter(idx, name, hasImage, hasVoice) {
   if (selectData.embedding_warning) appendSystemMsg(selectData.embedding_warning);
   if (privateMode) appendSystemMsg('🔒 プライベートモード: この会話は記憶に追加されません');
   if (assistantMode) appendSystemMsg('💡 アシスタントモード: キャラクターのままアシスタントとして応答します');
+  await refreshAsmrMode();
+  if (asmrMode) appendSystemMsg('🎧 ASMRモード: 耳元で囁く声で話します');
   setBackgroundImage(selectedImageUrl);
   logSessionId      = null;
   pendingLogChar    = name;
@@ -5843,6 +5863,59 @@ async function toggleAssistantMode() {
   }
   showErrorToast(assistantMode ? '💡 アシスタントモード ON' : 'アシスタントモード OFF',
                  assistantMode ? 'success' : 'error');
+}
+
+/* ══════════════════════════════
+   ASMRモード トグル
+   ON の間は v5 で常に囁き声で話す（会話・再生成・書き出し・直接TTS）。
+   状態はサーバーのメモリにだけ持ち、アプリを起動し直すと OFF に戻る。
+══════════════════════════════ */
+function setAsmrModeState(enabled, available) {
+  asmrMode = !!enabled;
+  asmrAvailable = !!available;
+  $asmrModeBadge.classList.toggle('active', asmrMode);
+}
+
+async function refreshAsmrMode() {
+  try {
+    const res = await fetch(`${API}/asmr_mode`);
+    if (!res.ok) return;
+    const data = await res.json();
+    const wasOn = asmrMode;
+    setAsmrModeState(data.enabled, data.available);
+    if (wasOn && !asmrMode && selectedIndex !== null) {
+      appendSystemMsg('ASMRモード OFF: 接続先が Irodori-TTS v5 ではないため');
+    }
+  } catch (_) { /* 状態を取得できないときは今の表示のまま */ }
+}
+
+async function toggleAsmrMode() {
+  const next = !asmrMode;
+  let data;
+  try {
+    const res = await fetch(`${API}/asmr_mode`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: next }),
+    });
+    data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+  } catch(e) {
+    showErrorToast('ASMRモードの切り替えに失敗しました: ' + e.message);
+    return;
+  }
+  setAsmrModeState(next, asmrAvailable || next);
+  if (selectedIndex !== null) {
+    appendSystemMsg(asmrMode
+      ? '🎧 ASMRモード ON: 耳元で囁く声で話します（声によっては囁きになりにくいことがあります）'
+      : 'ASMRモード OFF: 通常の声に戻ります');
+  }
+  if (data.prompt_missing) {
+    showErrorToast('prompts/acting/asmr.txt が見つからないため、声だけ囁きになります');
+    return;
+  }
+  showErrorToast(asmrMode ? '🎧 ASMRモード ON' : 'ASMRモード OFF',
+                 asmrMode ? 'success' : 'error');
 }
 
 /* ══════════════════════════════
@@ -8168,6 +8241,7 @@ async function applyApiConfig() {
     document.body.classList.toggle('text-shadow-mode', $acTextShadow.checked);
     document.body.classList.toggle('no-bubble-blur', !$acBubbleBlur.checked);
     await applyLogAutoSave($acLogAutoSave.checked);
+    await refreshAsmrMode();
     showErrorToast('✓ 設定を保存しました', 'success');
   } catch(e) {
     showErrorToast('設定保存エラー: ' + e.message);

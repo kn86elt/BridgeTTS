@@ -65,6 +65,7 @@ _BRACKET_BODY = re.compile(r"^[A-Za-z][A-Za-z ,'-]{0,59}$")
 _SCOPE_PATTERN = "|".join(re.escape(tag) for tag in SCOPED_TAGS)
 _SCOPE_MARKUP = re.compile(r"<(/?)(" + _SCOPE_PATTERN + r")>", re.IGNORECASE)
 _ANY_ANGLE_MARKUP = re.compile(r"<(/?)([A-Za-z][^<>]*?)>")
+_WHISPER_CONFLICT = re.compile(r"</?(?:whisper|forceful)>", re.IGNORECASE)
 _EVENT_WORDS = set("""pause breath breaths inhale inhalation exhale exhalation sigh gasp gasps chuckle giggle laugh laughing sob sniffle sniff hum moan groan grunt whimper yawn yawning cough coughing gulp swallow click smack sound sounds panting hesitation intake scoff""".split())
 _REMOVABLE_EMOJI_MARKERS = "\ufe0f\u200d\u20e3"
 _KNOWN_EMOJI_ITEMS = sorted(
@@ -324,9 +325,11 @@ def is_tag_only_or_partial(text: str) -> bool:
 class ActingSession:
     """Carry delivery and scope tags across ordered TTS chunks in one reply."""
 
-    def __init__(self, profile: str, terminators: str):
+    def __init__(self, profile: str, terminators: str, *, whisper: bool = False):
         self.profile = profile
         self.terminators = terminators
+        # ASMRモード: v5 でかたまり全体を <whisper>…</whisper> で囲む
+        self.whisper = whisper
         self._delivery: str | None = None
         self._open_scopes: list[str] = []
 
@@ -388,6 +391,9 @@ class ActingSession:
             return strip_directions(text, known_only=True)
 
         text = sanitize_tags(convert_emoji(text, self.terminators)).strip()
+        if self.whisper:
+            # 全体を囁きで囲むので、LLM が書いた囁き・勢いよくの囲むタグは外す
+            text = _WHISPER_CONFLICT.sub("", text).strip()
         text = self._balance_scopes(text)
 
         last_delivery = None
@@ -404,4 +410,6 @@ class ActingSession:
 
         if not strip_directions(text).strip():
             return ""
+        if self.whisper:
+            return f"<whisper>{text}</whisper>"
         return text
