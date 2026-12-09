@@ -1504,6 +1504,8 @@ body.text-shadow-mode .msg-text {
 }
 /* 絵文字非表示モード */
 body.hide-emoji .emoji-char { display: none; }
+.acting-tag { color: var(--muted); }
+body.hide-emoji .acting-tag { display: none; }
 /* 吹き出しぼかし無効モード */
 body.no-bubble-blur .msg-bubble {
   backdrop-filter: none;
@@ -1732,6 +1734,14 @@ body.no-bubble-blur .msg-bubble {
             <option value="v2">v2</option>
           </select>
           <div style="font-size:12px; color:var(--muted); margin-top:4px">接続先のAPI形式を指定します。モデル・生成設定は下で変更できます。</div>
+        </div>
+        <div style="margin-top:10px">
+          <label class="api-field-label" for="ac-acting-style">演技指定の書き方（v5接続時）</label>
+          <select class="api-field-select" id="ac-acting-style" style="margin-top:4px">
+            <option value="tags">タグ（LLMがv5のタグを書く）</option>
+            <option value="emoji">絵文字（LLMは絵文字を書き、送信時にタグへ変換）</option>
+          </select>
+          <div style="font-size:12px; color:var(--muted); margin-top:4px">v4以前の接続先では、この設定に関係なく絵文字を使います。</div>
         </div>
         <details style="margin-top:12px">
           <summary style="cursor:pointer">TTSモデル・生成設定</summary>
@@ -2361,7 +2371,7 @@ body.no-bubble-blur .msg-bubble {
         </label>
         <label class="ctrl-label">
           <input type="checkbox" id="emoji-toggle" checked>
-          <span>絵文字を表示</span>
+          <span>演技指定を表示</span>
         </label>
         <div class="ctrl-row-num">
           <span>文章数</span>
@@ -4522,20 +4532,73 @@ function _emojiFragment(text) {
   return frag;
 }
 
-// ストリーミング中にトークンを追記（絵文字は即座にラップ）
-function appendToken(textEl, token) {
-  _EMOJI_RE.lastIndex = 0;
-  if (!_EMOJI_RE.test(token)) { _EMOJI_RE.lastIndex = 0; textEl.appendChild(document.createTextNode(token)); return; }
-  textEl.appendChild(_emojiFragment(token));
+const _PENDING_ACTING_TEXT = new WeakMap();
+const _ACTING_CANDIDATE_RE = /\[[^\]]*\]|<\/?[A-Za-z][^<>]*>/g;
+
+function _isActingTag(text) {
+  return /^\[[a-z][a-z ,'-]{0,59}\]$/.test(text)
+    || /^<\/?(?:whisper|emphasis|soft|fast|slow|stress|forceful)>$/i.test(text);
 }
 
-// テキスト確定後に絵文字を一括ラップ（直接代入 / 履歴ロード用）
+function _actingFragment(text) {
+  const fragment = document.createDocumentFragment();
+  _ACTING_CANDIDATE_RE.lastIndex = 0;
+  let lastIndex = 0;
+  let match;
+  while ((match = _ACTING_CANDIDATE_RE.exec(text)) !== null) {
+    if (match.index > lastIndex) fragment.appendChild(_emojiFragment(text.slice(lastIndex, match.index)));
+    if (_isActingTag(match[0])) {
+      const span = document.createElement('span');
+      span.className = 'acting-tag';
+      span.textContent = match[0];
+      fragment.appendChild(span);
+    } else {
+      fragment.appendChild(_emojiFragment(match[0]));
+    }
+    lastIndex = _ACTING_CANDIDATE_RE.lastIndex;
+  }
+  if (lastIndex < text.length) fragment.appendChild(_emojiFragment(text.slice(lastIndex)));
+  _ACTING_CANDIDATE_RE.lastIndex = 0;
+  return fragment;
+}
+
+function _pendingActingStart(text) {
+  const starts = [];
+  const bracket = text.lastIndexOf('[');
+  if (bracket >= 0 && /^\[(?:[a-z][a-z ,'-]{0,58})?$/.test(text.slice(bracket))) starts.push(bracket);
+  const angle = text.lastIndexOf('<');
+  if (angle >= 0 && /^<\/?[a-z]{0,8}$/.test(text.slice(angle))) starts.push(angle);
+  return starts.length ? Math.max(...starts) : -1;
+}
+
+function flushPendingActingToken(textEl) {
+  const pending = _PENDING_ACTING_TEXT.get(textEl);
+  if (!pending) return;
+  _PENDING_ACTING_TEXT.delete(textEl);
+  textEl.appendChild(_emojiFragment(pending));
+}
+
+// ストリーミング中は分割されたタグを保留し、完成後に絵文字・タグをラップする
+function appendToken(textEl, token) {
+  const combined = (_PENDING_ACTING_TEXT.get(textEl) || '') + token;
+  _PENDING_ACTING_TEXT.delete(textEl);
+  const pendingStart = _pendingActingStart(combined);
+  const visible = pendingStart >= 0 ? combined.slice(0, pendingStart) : combined;
+  if (pendingStart >= 0) _PENDING_ACTING_TEXT.set(textEl, combined.slice(pendingStart));
+  if (visible) textEl.appendChild(_actingFragment(visible));
+}
+
+// テキスト確定後に絵文字・演技タグを一括ラップ（直接代入 / 履歴ロード用）
 function wrapEmojis(textEl) {
+  flushPendingActingToken(textEl);
   const text = textEl.textContent;
+  const actingTarget = textEl.dataset && textEl.dataset.actingTags === 'true';
   _EMOJI_RE.lastIndex = 0;
-  if (!_EMOJI_RE.test(text)) { _EMOJI_RE.lastIndex = 0; return; }
+  const hasEmoji = _EMOJI_RE.test(text);
+  _EMOJI_RE.lastIndex = 0;
+  if (!actingTarget && !hasEmoji) return;
   textEl.innerHTML = '';
-  textEl.appendChild(_emojiFragment(text));
+  textEl.appendChild(actingTarget ? _actingFragment(text) : _emojiFragment(text));
 }
 
 function appendMessage(role, name, imageUrl) {
@@ -4562,6 +4625,7 @@ function appendMessage(role, name, imageUrl) {
   // テキスト行
   const textEl = document.createElement('div');
   textEl.className = 'msg-text';
+  if (role === 'char') textEl.dataset.actingTags = 'true';
   bubble.appendChild(textEl);
 
   // フッター（右下のスピナー/再生ボタン領域）- charメッセージのみ
@@ -5400,42 +5464,49 @@ async function consumeStream(response, bubbleRefs, cursorEl) {
   // TTS生成中はスピナー表示
   if (spinner) spinner.style.display = 'flex';
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
 
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split('\n');
-    buffer = lines.pop();
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop();
 
-    for (const line of lines) {
-      if (!line.startsWith('data: ')) continue;
-      let data;
-      try { data = JSON.parse(line.slice(6)); } catch { continue; }
+      for (const line of lines) {
+        if (!line.startsWith('data: ')) continue;
+        let data;
+        try { data = JSON.parse(line.slice(6)); } catch { continue; }
 
-      if (data.audio) {
-        const dataUrl = 'data:audio/wav;base64,' + data.audio;
-        collectedAudio.push(dataUrl);
-        _pushAudio(dataUrl, bubbleRefs.bubble.parentElement);
-        playNextAudio();
-      }
-      if (data.token) {
-        cursorEl.remove();
-        appendToken(textEl, data.token);
-        textEl.appendChild(cursorEl);
-        if (!gameVisible()) scrollBottom();
-      }
-      if (data.done) {
-        cursorEl.remove();
-        reqId = data.req_id || null;
-        if (data.error_detail) errorDetail = data.error_detail;
-      }
-      if (data.error) {
-        cursorEl.remove();
-        textEl.insertAdjacentText('beforeend', `\n[エラー: ${data.error}]`);
-        if (!gameVisible()) showErrorToast(data.error);
+        if (data.audio) {
+          const dataUrl = 'data:audio/wav;base64,' + data.audio;
+          collectedAudio.push(dataUrl);
+          _pushAudio(dataUrl, bubbleRefs.bubble.parentElement);
+          playNextAudio();
+        }
+        if (data.token) {
+          cursorEl.remove();
+          appendToken(textEl, data.token);
+          textEl.appendChild(cursorEl);
+          if (!gameVisible()) scrollBottom();
+        }
+        if (data.done) {
+          flushPendingActingToken(textEl);
+          cursorEl.remove();
+          reqId = data.req_id || null;
+          if (data.error_detail) errorDetail = data.error_detail;
+        }
+        if (data.error) {
+          flushPendingActingToken(textEl);
+          cursorEl.remove();
+          textEl.insertAdjacentText('beforeend', `\n[エラー: ${data.error}]`);
+          if (!gameVisible()) showErrorToast(data.error);
+        }
       }
     }
+  } finally {
+    cursorEl.remove();
+    flushPendingActingToken(textEl);
   }
 
   // ポーリングで届く音声も収集して再生ボタンに反映
@@ -6647,6 +6718,7 @@ async function runTtsFileReading(groups) {
         }
 
         const refs = appendMessage('char', selectedName, selectedImageUrl);
+        refs.textEl.dataset.actingTags = 'false';
         refs.textEl.textContent = displayText;
         wrapEmojis(refs.textEl);
         scrollBottom();
@@ -7378,6 +7450,7 @@ const $acTtsPort          = document.getElementById('ac-tts-port');
 const $acTtsUseEnv        = document.getElementById('ac-tts-use-env');
 const $acTtsEnvText       = document.getElementById('ac-tts-env-text');
 const $acTtsVersion       = document.getElementById('ac-tts-version');
+const $acActingStyle      = document.getElementById('ac-acting-style');
 const $acTtsGeneration = document.getElementById('ac-tts-generation');
 const $acTtsProfile = document.getElementById('ac-tts-profile');
 const $acTtsModelPreset = document.getElementById('ac-tts-model-preset');
@@ -7959,6 +8032,7 @@ async function openApiConfigModal() {
       $acNoVoiceDefault.checked = (nvm === 'default_voice');
       // Irodori-TTSバージョン設定
       $acTtsVersion.value = s.tts_api_version || 'auto';
+      $acActingStyle.value = s.acting_style || 'tags';
       // 自動応答設定
       $acAutoReplyDelay.value   = s.auto_reply_delay ?? 3;
       const arTrigger = s.auto_reply_trigger || 'audio';
@@ -8072,6 +8146,7 @@ async function applyApiConfig() {
         log_auto_save:              $acLogAutoSave.checked,
         no_voice_mode:            $acNoVoiceDefault.checked ? 'default_voice' : 'off',
         tts_api_version:          $acTtsVersion.value,
+        acting_style:             $acActingStyle.value,
         auto_reply_delay:         parseInt($acAutoReplyDelay.value, 10) || 3,
         auto_reply_trigger:       $acArTriggerLlm.checked ? 'llm' : 'audio',
         memory_enabled:           $acMemoryEnabled.checked,
@@ -9100,6 +9175,92 @@ function vdSetBusy(busy, stoppable = false) {
   vdUpdateButtons();
 }
 
+function vdRenderEmojiPalette() {
+  const grid = document.getElementById('vd-emoji-grid');
+  if (!grid) return;
+  grid.replaceChildren();
+  const summary = grid.closest('details')?.querySelector('summary');
+  if (summary) summary.textContent = '絵文字パレット（話し方や効果音を指定）';
+  VD_EMOJIS.forEach(([emoji, label, hint]) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'vd-emoji-btn';
+    btn.textContent = `${emoji} ${label}`;
+    btn.title = hint;
+    btn.addEventListener('pointerdown', e => e.preventDefault());
+    btn.addEventListener('click', () => {
+      const start = $vdText.selectionStart ?? $vdText.value.length;
+      const end = $vdText.selectionEnd ?? start;
+      const next = $vdText.value.slice(0, start) + emoji + $vdText.value.slice(end);
+      if (next.length > $vdText.maxLength) return;
+      $vdText.value = next;
+      $vdText.focus();
+      $vdText.setSelectionRange(start + emoji.length, start + emoji.length);
+      vdUpdateTextCount();
+    });
+    grid.appendChild(btn);
+  });
+}
+
+
+function vdRenderActingPalette(items) {
+  if (!Array.isArray(items)) throw new Error('演技指定の一覧が不正です');
+  const grid = document.getElementById('vd-emoji-grid');
+  if (!grid) return;
+  const fragment = document.createDocumentFragment();
+  for (const item of items) {
+    if (!item || !item.tag) continue;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'vd-emoji-btn';
+    btn.textContent = item.ja;
+    btn.title = item.kind === 'scope' ? `<${item.tag}>…</${item.tag}>` : `[${item.tag}]`;
+    btn.addEventListener('pointerdown', e => e.preventDefault());
+    btn.addEventListener('click', () => {
+      const start = $vdText.selectionStart ?? $vdText.value.length;
+      const end = $vdText.selectionEnd ?? start;
+      let inserted;
+      let cursor;
+      if (item.kind === 'scope') {
+        const open = `<${item.tag}>`;
+        const close = `</${item.tag}>`;
+        const selected = $vdText.value.slice(start, end);
+        inserted = open + selected + close;
+        cursor = start + (selected ? inserted.length : open.length);
+      } else {
+        inserted = `[${item.tag}]`;
+        cursor = start + inserted.length;
+      }
+      const next = $vdText.value.slice(0, start) + inserted + $vdText.value.slice(end);
+      if (next.length > $vdText.maxLength) return;
+      $vdText.value = next;
+      $vdText.focus();
+      $vdText.setSelectionRange(cursor, cursor);
+      vdUpdateTextCount();
+    });
+    fragment.appendChild(btn);
+  }
+  grid.replaceChildren(fragment);
+  const summary = grid.closest('details')?.querySelector('summary');
+  if (summary) summary.textContent = 'タグパレット（話し方や効果音を指定）';
+}
+
+
+async function vdUpdateActingPalette(status) {
+  if (!status.available) return;
+  if (status.profile !== 'v5') {
+    vdRenderEmojiPalette();
+    return;
+  }
+  try {
+    const response = await fetch(`${API}/acting_directions`);
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !Array.isArray(data.items)) throw new Error('演技指定を取得できません');
+    vdRenderActingPalette(data.items);
+  } catch (_) { /* 現在のパレットを維持する */ }
+}
+
+
 function vdInit() {
   if (vdInitialized) return;
   vdInitialized = true;
@@ -9118,27 +9279,7 @@ function vdInit() {
       box.appendChild(chip);
     });
   });
-  const grid = document.getElementById('vd-emoji-grid');
-  VD_EMOJIS.forEach(([emoji, label, hint]) => {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'vd-emoji-btn';
-    btn.textContent = `${emoji} ${label}`;
-    btn.title = hint;
-    // pointerdown で既定動作を止め、セリフ欄のカーソル位置を保ったまま挿入する
-    btn.addEventListener('pointerdown', e => e.preventDefault());
-    btn.addEventListener('click', () => {
-      const start = $vdText.selectionStart ?? $vdText.value.length;
-      const end   = $vdText.selectionEnd ?? start;
-      const next  = $vdText.value.slice(0, start) + emoji + $vdText.value.slice(end);
-      if (next.length > $vdText.maxLength) return;
-      $vdText.value = next;
-      $vdText.focus();
-      $vdText.setSelectionRange(start + emoji.length, start + emoji.length);
-      vdUpdateTextCount();
-    });
-    grid.appendChild(btn);
-  });
+  vdRenderEmojiPalette();
   vdSetGeneration(null);
   vdParamsChanged();
   vdUpdateTextCount();
@@ -9159,6 +9300,7 @@ async function vdCheckStatus() {
       const untouched = vdSameGeneration(vdGetGeneration(), vdGenDefaults);
       vdGenDefaults = vdGenDefaultsFrom(d, VD_GEN_DEFAULTS);
       if (untouched) vdSetGeneration(null);
+      await vdUpdateActingPalette(d);
       $vdStatus.className = 'vd-status ok';
       $vdStatus.textContent = `✓ VoiceDesignを利用できます（${d.url}${vdModel ? ' / モデル: ' + vdModel : ''}）`;
     } else {

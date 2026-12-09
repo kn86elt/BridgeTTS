@@ -20,6 +20,7 @@ from game_mode import GameEngine, GameError
 from game_mode.llm import OpenAIGameLLM, REASONING_OFF_BODY, strip_reasoning
 from game_mode.transcript import GameTranscriptWriter
 from game_mode.saves import GameSaveStore
+import acting
 import io
 import math
 import webbrowser
@@ -84,6 +85,7 @@ DEFAULT_SETTINGS = {
     # 参照音声なしキャラのTTS動作
     "no_voice_mode": "off",        # "off"=音声オフで使用 / "default_voice"=デフォルト音声で使用
     "tts_api_version": "auto",     # "auto"=自動検出 / "v2" / "v3" / "v4"
+    "acting_style": "tags",        # "tags"=v5タグ / "emoji"=絵文字
     # テキスト読み上げ（ファイル/ペースト）設定
     "tts_file_batch_size": 2,      # 読み上げ1吹き出しあたりの文章数 (1〜5)
     "tts_read_strip_enabled": True,    # 読み上げ時に除去文字を適用するか
@@ -1060,11 +1062,53 @@ def _get_active_sys_prompt_text(settings: dict) -> str:
         return file_text
 
 
+def _acting_format(settings: dict) -> str:
+    """LLM に書かせる演技指定の形式。"""
+    configured = settings.get("tts_api_version", "auto")
+    profile = configured if configured in DEFAULT_TTS_CONFIG else tts_api_version
+    return "tags" if profile == "v5" and settings.get("acting_style", "tags") != "emoji" else "emoji"
+
+
+def _inject_acting_directions(text: str, settings: dict) -> str:
+    """プロンプトの差し込み記号を選択中の演技指定節に置き換える。"""
+    format_name = _acting_format(settings)
+    for mode in ("chat", "assistant"):
+        marker = "{{ACTING_DIRECTIONS:" + mode + "}}"
+        if marker not in text:
+            continue
+        path = os.path.join(PROMPTS_DIR, "acting", f"{mode}_{format_name}.txt")
+        if not os.path.isfile(path):
+            print(f"[Prompt] WARNING: {path} が見つかりません")
+            directions = ""
+        else:
+            with open(path, "r", encoding="utf-8") as f:
+                directions = f.read().strip()
+        directions = directions.replace("{{ACTING_LIST}}", acting.render_tag_list())
+        text = text.replace(marker, directions)
+    return text
+
+
+def _rebuild_system_message(settings: dict) -> None:
+    """選択中キャラクターの system メッセージだけを作り直す。"""
+    if not state.selected or not state.memory or state.memory[0].get("role") != "system":
+        return
+    char_setting = _resolve_char_setting(state.selected)
+    state.memory[0] = {"role": "system", "content": _build_system_prompt("", char_setting, settings)}
+
+
+def _acting_session() -> acting.ActingSession:
+    """今の接続先に合わせた、1回の応答ぶんの演技指定の処理。"""
+    get_tts_client()
+    settings = load_settings()
+    terminators = str(settings.get("tts_split_chars") or "") or DEFAULT_SENTENCE_TERMINATORS
+    return acting.ActingSession(tts_api_version, terminators)
+
+
 def _build_system_prompt(base_prompt: str, char_setting: str, settings: dict) -> str:
     """sys_prompt + char_setting を設定順で合成する。
     base_prompt 引数は後方互換のため残すが使用しない
     sys_prompt と char_setting を設定順で合成する。"""
-    sys_text   = _get_active_sys_prompt_text(settings)
+    sys_text   = _inject_acting_directions(_get_active_sys_prompt_text(settings), settings)
     after_char = settings.get("system_prompt_after_char", False)
 
     parts = []
@@ -1826,8 +1870,11 @@ def select_character(req: SelectRequest, request: Request):
 
     char_setting = _resolve_char_setting(selected)
 
-    # システムプロンプトの合成
     settings = load_settings()
+    # キャラ選択のたびにEmbedding対応とAPI形式を再確認してからプロンプトを作る。
+    _refresh_embedding_support()
+
+    # システムプロンプトの合成
     sys_prompt_text = _build_system_prompt(base_prompt, char_setting, settings)
 
     conversation = _conversation_transition(request)
@@ -1842,9 +1889,6 @@ def select_character(req: SelectRequest, request: Request):
         state.mem_pending    = []
         state.mem_user_turns = 0
     _begin_session(state.selected["name"], settings, private=req.private)
-
-    # キャラ選択のたびにEmbedding対応を再確認（TTSサーバーが再起動された可能性があるため）
-    _refresh_embedding_support()
 
     # Speaker Embedding非対応APIの場合に警告メッセージを生成
     embedding_warning = None
@@ -1903,10 +1947,7 @@ def set_assistant_mode(req: AssistantModeRequest):
         settings["assistant_mode"] = enabled
         save_settings(settings)
 
-    if state.selected and state.memory and state.memory[0].get("role") == "system":
-        char_setting = _resolve_char_setting(state.selected)
-        state.memory[0] = {"role": "system",
-                           "content": _build_system_prompt("", char_setting, settings)}
+    _rebuild_system_message(settings)
 
     prompt_missing = enabled and not _read_file_prompt(ASSISTANT_PROMPT_FILE)
     return {"status": "ok", "enabled": enabled, "prompt_missing": prompt_missing}
@@ -2160,22 +2201,26 @@ DEFAULT_SENTENCE_TERMINATORS = "。！？?!♪♫☆★"
 _SENT_MATCHER_CACHE: dict = {}
 
 
-def get_sentence_matcher(settings: dict):
-    """1文にマッチするパターンを返す。文は終端文字までで、直後に続く
-    絵文字(演技指定)・空白を挟んだ絵文字も同じ文に含める。
-    終端文字は設定 tts_split_chars で変更できる。"""
+def get_sentence_matcher(settings: dict, tag_aware: bool = False):
+    """文末と、その直後の絵文字または v5 の閉じタグを含む文パターンを返す。"""
     chars = str(settings.get("tts_split_chars") or "") or DEFAULT_SENTENCE_TERMINATORS
-    pat = _SENT_MATCHER_CACHE.get(chars)
+    key = (chars, bool(tag_aware))
+    pat = _SENT_MATCHER_CACHE.get(key)
     if pat is None:
         cls = "".join(re.escape(c) for c in chars)
-        pat = re.compile(r'.*?[' + cls + r'](?:\s*' + EMOJI_PAT.pattern + r')*', re.S)
-        _SENT_MATCHER_CACHE[chars] = pat
+        close_tags = ""
+        if tag_aware:
+            scope_names = "|".join(re.escape(name) for name in acting.SCOPED_TAGS)
+            close_tags = r"(?:</(?:" + scope_names + r")>)*"
+        pat = re.compile(r".*?[" + cls + r"](?:\s*" + EMOJI_PAT.pattern + r")*" + close_tags, re.S)
+        _SENT_MATCHER_CACHE[key] = pat
     return pat
 
 
 def split_text_sentences(text: str, settings: dict) -> list[str]:
-    """完成済みテキストを文リストに分割する(終端のない残りも1文として含む)。"""
-    matcher = get_sentence_matcher(settings)
+    """完成済みテキストを文リストに分割する。v5ではタグだけの文を直前へ結合する。"""
+    tag_aware = tts_api_version == "v5"
+    matcher = get_sentence_matcher(settings, tag_aware=tag_aware)
     sentences: list[str] = []
     pos = 0
     for m in matcher.finditer(text):
@@ -2184,7 +2229,15 @@ def split_text_sentences(text: str, settings: dict) -> list[str]:
         pos = m.end()
     if text[pos:].strip():
         sentences.append(text[pos:])
-    return sentences
+    if not tag_aware:
+        return sentences
+    merged: list[str] = []
+    for sentence in sentences:
+        if acting.is_tag_only_or_partial(sentence) and merged:
+            merged[-1] += sentence
+        else:
+            merged.append(sentence)
+    return merged
 
 def clean_for_tts(text: str) -> str:
     """括弧内を除去するのみ。絵文字は元の位置のまま残す。
@@ -2323,7 +2376,6 @@ def stream_llm_with_tts(messages: list, tts_enabled: bool, memorize_user_text: s
     settings = load_settings()
     tts_batch_size: int = settings.get("tts_batch_size", 0)  # 0=すべて
     no_voice_mode: str  = settings.get("no_voice_mode", "off")
-    sent_matcher = get_sentence_matcher(settings)
 
     voice_source = _voice_source(state.selected)
     # TTS使用可否: 音声/Embeddingありキャラ、またはデフォルト音声モードで音声なしキャラ
@@ -2336,6 +2388,11 @@ def stream_llm_with_tts(messages: list, tts_enabled: bool, memorize_user_text: s
     tts_voice_path = _character_voice_reference(state.selected) if state.selected.get("has_voice") else None
     tts_embedding_path = voice_source["embedding_path"]
     tts_embedding_forced = voice_source["embedding_forced"]
+    # 演技指定の処理は TTS サーバーへの接続を伴うため、TTS を使うときだけ作る
+    # （TTS オフのときに停止中のサーバーへ毎回接続を試みて応答が遅れるのを防ぐ）
+    session = _acting_session() if tts_enabled and tts_available else None
+    tag_aware = tts_api_version == "v5"
+    sent_matcher = get_sentence_matcher(settings, tag_aware=tag_aware)
 
     full_answer = ""
     llm_buffer = ""
@@ -2362,6 +2419,7 @@ def stream_llm_with_tts(messages: list, tts_enabled: bool, memorize_user_text: s
             pending_sentences = pending_sentences[batch:]
             combined = "".join(chunk_sentences)
             s = clean_for_tts(combined)
+            s = session.prepare(s)
             if len(s) > 1:
                 enqueue_tts(s, tts_voice_path, req_id, tts_embedding_path, tts_embedding_forced)
                 enqueued_count += 1
@@ -2385,10 +2443,10 @@ def stream_llm_with_tts(messages: list, tts_enabled: bool, memorize_user_text: s
 
             if tts_enabled and tts_available:
                 matches = list(sent_matcher.finditer(llm_buffer))
-                # バッファ末尾で終わる文は、演技指定の絵文字が次チャンクで
-                # 届く可能性があるため、非絵文字の文字が続くまで確定しない
-                if matches and not llm_buffer[matches[-1].end():].strip():
-                    matches.pop()
+                if matches:
+                    trailing = llm_buffer[matches[-1].end():]
+                    if not trailing.strip() or (tag_aware and acting.is_tag_only_or_partial(trailing)):
+                        matches.pop()
                 if matches:
                     for m in matches:
                         if m.group().strip():
@@ -2409,6 +2467,7 @@ def stream_llm_with_tts(messages: list, tts_enabled: bool, memorize_user_text: s
                     combined = "".join(pending_sentences)
                     pending_sentences = []
                     s = clean_for_tts(combined)
+                    s = session.prepare(s)
                     if len(s) > 1:
                         enqueue_tts(s, tts_voice_path, req_id, tts_embedding_path, tts_embedding_forced)
                 else:
@@ -2418,6 +2477,7 @@ def stream_llm_with_tts(messages: list, tts_enabled: bool, memorize_user_text: s
                         pending_sentences = pending_sentences[tts_batch_size:]
                         combined = "".join(chunk)
                         s = clean_for_tts(combined)
+                        s = session.prepare(s)
                         if len(s) > 1:
                             enqueue_tts(s, tts_voice_path, req_id, tts_embedding_path, tts_embedding_forced)
                     # 端数
@@ -2425,12 +2485,13 @@ def stream_llm_with_tts(messages: list, tts_enabled: bool, memorize_user_text: s
                         combined = "".join(pending_sentences)
                         pending_sentences = []
                         s = clean_for_tts(combined)
+                        s = session.prepare(s)
                         if len(s) > 1:
                             enqueue_tts(s, tts_voice_path, req_id, tts_embedding_path, tts_embedding_forced)
 
         state.memory.append({"role": "assistant", "content": full_answer})
         if memorize_user_text is not None:
-            _record_memory_turn(memorize_user_text, full_answer, settings)
+            _record_memory_turn(memorize_user_text, acting.strip_directions(full_answer), settings)
 
         # LLM完了を即通知。残音声があれば req_id をフロントに渡してポーリングさせる
         with finished_audios_lock:
@@ -2587,6 +2648,7 @@ def _user_reply_gen_reserved():
         if m.get("role") == "assistant":
             last_char_msg = m.get("content", "").strip()
             break
+    last_char_msg = acting.strip_directions(last_char_msg)
 
     if not last_char_msg:
         raise HTTPException(400, "キャラクターの発言履歴がありません")
@@ -2784,6 +2846,7 @@ def _tts_direct_reserved(req: DirectTTSRequest):
         raise HTTPException(400, "音声ファイルが設定されていません")
 
     text = clean_for_tts(req.text.strip())
+    text = _acting_session().prepare(text)
     if not text:
         raise HTTPException(400, "テキストが空です")
 
@@ -2813,14 +2876,22 @@ def post_settings(data: dict = Body(...)):
     """設定を保存する（ロック付き read-modify-write でレースコンディションを防ぐ）"""
     previous_auto_save = True
     updated_auto_save = True
+    acting_changed = False
+    version_changed = False
     with _settings_lock:
         current = load_settings()
         previous_auto_save = current.get("log_auto_save", True) is not False
+        acting_changed = "acting_style" in data and current.get("acting_style", "tags") != data["acting_style"]
+        version_changed = "tts_api_version" in data and current.get("tts_api_version", "auto") != data["tts_api_version"]
         current.update(data)
         updated_auto_save = current.get("log_auto_save", True) is not False
         save_settings(current)
     if not previous_auto_save and updated_auto_save:
         _game_engine.save_current_log()
+    if version_changed:
+        _refresh_embedding_support()
+    if acting_changed or version_changed:
+        _rebuild_system_message(current)
     return JSONResponse({"status": "ok"})
 
 
@@ -3147,7 +3218,8 @@ def game_audio(game_id: str, req: GameAudioRequest):
         with finished_audios_lock:
             finished_audios.setdefault(req_id, {"audios": [], "queued": 0, "completed": 0})
         try:
-            enqueue_tts(record["text"], record["voice_path"], req_id, record["embedding_path"])
+            prepared = _acting_session().prepare(record["text"])
+            enqueue_tts(prepared if prepared else record["text"], record["voice_path"], req_id, record["embedding_path"])
         except Exception as exc:
             with finished_audios_lock:
                 finished_audios.pop(req_id, None)
@@ -3175,6 +3247,17 @@ def list_prompts():
         if f.endswith(".txt") and os.path.isfile(os.path.join(PROMPTS_DIR, f))
     ])
     return JSONResponse(files)
+
+
+@app.get("/acting_directions")
+def get_acting_directions():
+    settings = load_settings()
+    return JSONResponse({
+        "profile": tts_api_version,
+        "format": _acting_format(settings),
+        "style": settings.get("acting_style", "tags"),
+        "items": acting.items_for_client(),
+    })
 
 
 @app.get("/prompts/{filename}")
@@ -3303,6 +3386,7 @@ def tts_regen(req: TtsRegenRequest):
 
     settings = load_settings()
     tts_batch_size: int = settings.get("tts_batch_size", 0)
+    session = _acting_session()
 
     req_id = f"regen_{int(time.time() * 1000)}"
     with finished_audios_lock:
@@ -3317,6 +3401,7 @@ def tts_regen(req: TtsRegenRequest):
     def enqueue_batch(chunk: list[str]):
         combined = "".join(chunk)
         s = clean_for_tts(combined)
+        s = session.prepare(s)
         if len(s) > 1:
             enqueue_tts(s, voice_path, req_id, embedding_path, voice_source["embedding_forced"])
 
@@ -3452,12 +3537,14 @@ def tts_export(req: TtsExportRequest):
 
     settings      = load_settings()
     tts_batch_size = settings.get("tts_batch_size", 0)
+    session = _acting_session()
 
     # バッチ分割して各バッチをTTS生成
     batches = _split_into_batches(text, tts_batch_size)
     wav_bytes_list: list[bytes] = []
     for batch_text in batches:
         s = clean_for_tts(batch_text)
+        s = session.prepare(s)
         if len(s) <= 1:
             continue
         audio_b64 = generate_and_encode_tts(
@@ -3645,6 +3732,9 @@ def post_api_config(data: dict = Body(...)):
         print(f"[API Config] VoiceDesign -> {VD_API_URL}")
 
     save_settings(settings)
+    if tts_changed:
+        _refresh_embedding_support()
+        _rebuild_system_message(settings)
     return JSONResponse({"status": "ok", "changed": changed})
 
 
@@ -4136,8 +4226,13 @@ def voice_design_generate(data: dict = Body(...)):
             params = _v5_params(info)
             if _v5_param_name(params, "voice_caption") is None:
                 raise HTTPException(503, "接続先のIrodori-TTS v5にVoice captionの入力が見つかりません。")
+            settings = load_settings()
+            terminators = str(settings.get("tts_split_chars") or "") or DEFAULT_SENTENCE_TERMINATORS
+            prepared_text = acting.ActingSession("v5", terminators).prepare(text)
+            if not prepared_text:
+                raise HTTPException(400, "セリフを入力してください")
             values = {
-                "text": text,
+                "text": prepared_text,
                 "speaker_source": "voice_caption" if caption else "none",
                 "voice_caption": caption,
                 "ref_wavs": None,
@@ -4379,9 +4474,12 @@ def voice_design_conversation_test(data: dict = Body(...)):
         raise HTTPException(400, "セリフを入力してください")
     if len(text) > VD_CONV_TEXT_MAX_CHARS:
         raise HTTPException(400, f"セリフは{VD_CONV_TEXT_MAX_CHARS}文字以内にしてください")
+    prepared_text = _acting_session().prepare(text)
+    if not prepared_text:
+        raise HTTPException(400, "セリフを入力してください")
     if get_tts_client() is None:
         raise HTTPException(503, f"会話用のTTSサーバーに接続できません（{TTS_API_URL}）")
-    audio_b64 = generate_and_encode_tts(text, reference, None, seed_override=VD_CONV_TEST_SEED)
+    audio_b64 = generate_and_encode_tts(prepared_text, reference, None, seed_override=VD_CONV_TEST_SEED)
     if audio_b64 is None:
         raise HTTPException(502, "会話用サーバーでの生成に失敗しました")
     return {"audio": audio_b64, "text": text, "seed": VD_CONV_TEST_SEED}
