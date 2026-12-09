@@ -1720,12 +1720,13 @@ body.no-bubble-blur .msg-bubble {
             <span class="api-sep-label">:</span>
             <input class="api-field-input api-port-input" id="ac-vd-port" type="number" min="1" max="65535" placeholder="7861">
           </div>
-          <div style="font-size:12px; color:var(--muted); margin-top:4px">Irodori-TTS の gradio_app_voicedesign.py を起動したポートを指定します。会話用のTTSサーバとは別に起動が必要です。</div>
+          <div style="font-size:12px; color:var(--muted); margin-top:4px">v4系ではIrodori-TTSのgradio_app_voicedesign.pyを起動したポートを指定します。会話用のTTSサーバとは別に起動が必要です。v5では、会話用と同じ gradio_app.py のポートを指定できます。</div>
         </div>
         <div style="margin-top:10px">
           <div class="api-field-label">Irodori-TTS API形式</div>
           <select class="api-field-select" id="ac-tts-version" style="margin-top:4px">
             <option value="auto">自動検出</option>
+            <option value="v5">v5</option>
             <option value="v4">v4 / v4.1（MeanFlow含む）</option>
             <option value="v3">v3</option>
             <option value="v2">v2</option>
@@ -1737,13 +1738,13 @@ body.no-bubble-blur .msg-bubble {
           <fieldset id="ac-tts-generation" disabled style="border:0; padding:10px 0 0; margin:0; min-width:0">
             <label class="api-field-label" for="ac-tts-profile">編集する設定</label>
             <select class="api-field-select" id="ac-tts-profile">
-              <option value="v4">v4 / v4.1</option><option value="v3">v3</option><option value="v2">v2</option>
+              <option value="v5">v5</option><option value="v4">v4 / v4.1</option><option value="v3">v3</option><option value="v2">v2</option>
             </select>
             <div style="font-size:12px; color:var(--muted); margin-top:4px">設定はAPI形式ごとに保存され、接続時に選ばれた形式のものを使用します。</div>
             <label class="api-field-label" for="ac-tts-model-preset" style="margin-top:10px">モデル</label>
             <select class="api-field-select" id="ac-tts-model-preset"></select>
             <input class="api-field-input" id="ac-tts-checkpoint" type="text" aria-label="モデルのリポジトリIDまたはパス" placeholder="モデルのリポジトリID / サーバー上のファイルパス" style="width:100%; margin-top:6px">
-            <div style="font-size:12px; color:var(--muted); margin-top:4px">v4のAPIでも旧v2/v3モデルを選べます。声を比較するときは参照音声・ステップ数・サンプリング方式を揃えてください。モデルの選択ではAPI形式やSway設定は変更しません。</div>
+            <div style="font-size:12px; color:var(--muted); margin-top:4px">v4のAPIでも旧v2/v3モデルを選べます。声を比較するときは参照音声・ステップ数・サンプリング方式を揃えてください。モデルの選択ではAPI形式やSway設定は変更しません。v5ではv5用のモデルだけを使えます。</div>
             <input class="api-field-input" id="ac-tts-model-name" type="text" maxlength="80" aria-label="追加モデルの表示名" placeholder="一覧に追加するモデルの表示名" style="width:100%; margin-top:6px">
             <div style="display:flex; gap:8px; margin-top:6px">
               <button type="button" class="api-field-select" id="ac-tts-model-add">このモデルを一覧に追加</button>
@@ -1752,7 +1753,7 @@ body.no-bubble-blur .msg-bubble {
             <div style="font-size:12px; color:var(--muted); margin-top:4px">「適用」で一覧を保存します。追加時にはモデルを取得しません。信頼できる配布元のモデルを使用してください。</div>
             <label class="api-field-label" for="ac-tts-steps" style="margin-top:10px">生成ステップ数</label>
             <input class="api-field-input" id="ac-tts-steps" type="number" min="1" step="1" placeholder="空欄：モデル既定値" style="width:100%">
-            <div style="font-size:12px; color:var(--muted); margin-top:4px">通常版は20、MeanFlowは4ステップから調整できます。v4は空欄でモデル既定値を使用します。</div>
+            <div style="font-size:12px; color:var(--muted); margin-top:4px">通常版は20、MeanFlowは4ステップから調整できます。v4・v5は空欄でモデル既定値を使用します。</div>
             <label class="api-field-label" for="ac-tts-schedule" style="margin-top:10px">サンプリング方式</label>
             <select class="api-field-select" id="ac-tts-schedule"><option value="linear">Linear</option><option value="sway">Sway</option></select>
             <label class="api-field-label" for="ac-tts-sway" style="margin-top:10px">Sway係数</label>
@@ -7347,7 +7348,11 @@ let ttsEditingProfile = 'v4';
 let ttsConfigDirty = new Set();
 
 function ttsModelPresets(version) {
-  const builtin = version === 'v4' ? [
+  const builtin = version === 'v5' ? [
+    ['', 'サーバー既定モデル'],
+    ['Aratako/Irodori-TTS-v5-Small', 'v5 Small'],
+    ['Aratako/Irodori-TTS-v5-Small-MF', 'v5 Small MeanFlow'],
+  ] : version === 'v4' ? [
     ['', 'サーバー既定モデル'],
     ['Aratako/Irodori-TTS-v4.1-Small', 'v4.1 Small'],
     ['phasefield-audio/Irodori-TTS-v4.1-Anime', 'v4.1 Anime（phasefield-audio）'],
@@ -7380,7 +7385,7 @@ function readTtsGenerationForm() {
   const raw = $acTtsSteps.value.trim();
   const steps = raw === '' ? '' : Number(raw);
   if (steps !== '' && (!Number.isSafeInteger(steps) || steps < 1)) throw new Error('ステップ数は1以上の整数にしてください。');
-  if (steps === '' && ttsEditingProfile !== 'v4') throw new Error('v2/v3のステップ数を入力してください。');
+  if (steps === '' && !['v4', 'v5'].includes(ttsEditingProfile)) throw new Error('v2/v3のステップ数を入力してください。');
   const patch = { [`checkpoint_${ttsEditingProfile}`]: $acTtsCheckpoint.value.trim(), num_steps: steps };
   if (ttsEditingProfile !== 'v2') {
     const coefficient = Number($acTtsSway.value);
@@ -7445,7 +7450,7 @@ async function loadTtsGenerationSettings() {
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     ttsConfigDrafts = await response.json();
     const active = response.headers.get('X-TTS-API-Version');
-    const profile = ['v2', 'v3', 'v4'].includes($acTtsVersion.value) ? $acTtsVersion.value : ['v2', 'v3', 'v4'].includes(active) ? active : 'v4';
+    const profile = ['v2', 'v3', 'v4', 'v5'].includes($acTtsVersion.value) ? $acTtsVersion.value : ['v2', 'v3', 'v4', 'v5'].includes(active) ? active : 'v4';
     renderTtsGenerationForm(profile);
     $acTtsGeneration.disabled = false;
   } catch (error) { ttsConfigDrafts = null; $acTtsGenerationError.textContent = 'TTS生成設定を読み込めませんでした。開き直して再試行してください。'; }
@@ -7474,7 +7479,8 @@ $acTtsModelPreset.addEventListener('change', () => {
   const value = $acTtsModelPreset.value;
   if (value === 'custom') { $acTtsCheckpoint.focus(); return; }
   $acTtsCheckpoint.value = value;
-  if (value) $acTtsSteps.value = value.endsWith('-MF') ? 4 : 20;
+  if (ttsEditingProfile === 'v5') $acTtsSteps.value = '';
+  else if (value) $acTtsSteps.value = value.endsWith('-MF') ? 4 : 20;
   updateTtsSamplingControls();
 });
 $acTtsCheckpoint.addEventListener('input', () => {

@@ -281,7 +281,22 @@ _DEFAULT_TTS_V4 = {
     "duration_scale": 1.0,
 }
 
-DEFAULT_TTS_CONFIG = {"v2": _DEFAULT_TTS_V2, "v3": _DEFAULT_TTS_V3, "v4": _DEFAULT_TTS_V4}
+_DEFAULT_TTS_V5 = {
+    # 空文字は「送らない＝サーバー既定」。checkpoint が空ならサーバーの既定モデルを使う
+    "checkpoint_v5":     "",
+    "num_steps":         "",
+    "seed_raw":          "",
+    "duration_scale":    1.0,
+    "t_schedule_mode":   "linear",
+    "sway_coeff":        -1.0,
+    "cfg_scale_text":    "",
+    "cfg_scale_tag":     "",
+    "cfg_scale_speaker": "",
+    "cfg_scale_style":   "",
+    "style_caption":     "",
+}
+
+DEFAULT_TTS_CONFIG = {"v2": _DEFAULT_TTS_V2, "v3": _DEFAULT_TTS_V3, "v4": _DEFAULT_TTS_V4, "v5": _DEFAULT_TTS_V5}
 
 def load_tts_config() -> dict:
     """tts_config.json を読み込む。なければデフォルトを書き出して返す。
@@ -300,6 +315,7 @@ def load_tts_config() -> dict:
                     "v3": {**_DEFAULT_TTS_V3,
                            **{k: v for k, v in old_flat.items() if k in _DEFAULT_TTS_V3}},
                     "v4": dict(_DEFAULT_TTS_V4),
+                    "v5": dict(_DEFAULT_TTS_V5),
                 }
                 if "checkpoint_v2" in old_flat:
                     migrated["v2"]["checkpoint_v2"] = old_flat["checkpoint_v2"]
@@ -364,18 +380,111 @@ tts_generate_lock = threading.Lock()  # tts_client はスレッドセーフで�
 
 # --- 共通クライアントの保持 ---
 tts_client = None
-tts_api_version: str = "v2"      # get_tts_client() 接続時に設定・検出
-tts_supports_embedding: bool = False  # /_run_generation に uploaded_speaker_embedding があるか
+tts_api_version: str = "v2"      # get_tts_client() 接続時に設定・検出（v2/v3/v4/v5）
+tts_supports_embedding: bool = False  # 接続先APIがSpeaker Embeddingに対応するか
+
+
+# v5 の Gradio 入力。値はラベル（接続時に parameter_name へ引き直す）
+_V5_LABELS = {
+    "checkpoint":        "Checkpoint",
+    "text":              "Text",
+    "speaker_source":    "Speaker",
+    "voice_caption":     "Voice caption",
+    "ref_wavs":          "Reference audio",
+    "ref_embed":         "Speaker Inversion embedding",
+    "style_caption":     "Style caption",
+    "duration_scale":    "Duration scale",
+    "num_candidates":    "Candidates",
+    "seed":              "Seed",
+    "num_steps":         "Sampling steps",
+    "cfg_scale_text":    "Text guidance",
+    "cfg_scale_tag":     "Tag guidance",
+    "cfg_scale_speaker": "Speaker guidance",
+    "cfg_scale_voice":   "Voice caption guidance",
+    "cfg_scale_style":   "Style caption guidance",
+    "t_schedule_mode":   "Time schedule",
+    "sway_coeff":        "Sway coefficient",
+}
+
+
+def _v5_params(info: dict) -> list:
+    named = info.get("named_endpoints", {}) if isinstance(info, dict) else {}
+    endpoint = named.get("/generate", {}) if isinstance(named, dict) else {}
+    parameters = endpoint.get("parameters", []) if isinstance(endpoint, dict) else []
+    return parameters if isinstance(parameters, list) else []
+
+
+def _v5_param_name(params: list, key: str) -> str | None:
+    label = _V5_LABELS.get(key)
+    if not label:
+        return None
+    matches = [
+        param for param in params
+        if isinstance(param, dict)
+        and (param.get("label") == label
+             or isinstance(param.get("label"), str) and param["label"].startswith(label + " ("))
+    ]
+    if len(matches) != 1:
+        return None
+    return matches[0].get("parameter_name")
+
+
+def _v5_build_kwargs(params: list, values: dict, *, required: tuple = ("text", "speaker_source")) -> dict:
+    kwargs = {}
+    required_names = {}
+    for key in required:
+        parameter_name = _v5_param_name(params, key)
+        if parameter_name is None:
+            label = _V5_LABELS.get(key, key)
+            raise RuntimeError(f"v5 APIに入力「{label}」が見つかりません")
+        required_names[key] = parameter_name
+
+    for param in params:
+        if not isinstance(param, dict) or param.get("parameter_has_default", True):
+            continue
+        parameter_name = param.get("parameter_name")
+        if parameter_name:
+            kwargs[parameter_name] = "" if param.get("component") == "Textbox" else None
+
+    for key, value in values.items():
+        label = _V5_LABELS.get(key, key)
+        parameter_name = required_names.get(key) or _v5_param_name(params, key)
+        if parameter_name is None:
+            must_exist = key in required or (
+                key in {"ref_wavs", "ref_embed", "voice_caption"} and value not in (None, "")
+            )
+            if must_exist:
+                raise RuntimeError(f"v5 APIに入力「{label}」が見つかりません")
+            print(f"[TTS] v5: 入力「{label}」がないため送信しません")
+            continue
+        kwargs[parameter_name] = value
+    return kwargs
+
+
+def _tts_profile_from_info(info: dict) -> str:
+    named = info.get("named_endpoints", {}) if isinstance(info, dict) else {}
+    if not isinstance(named, dict):
+        return "v2"
+    params = _v5_params(info)
+    speaker_name = _v5_param_name(params, "speaker_source")
+    speaker = next((p for p in params if p.get("parameter_name") == speaker_name), {})
+    speaker_type = speaker.get("type", {}) if isinstance(speaker, dict) else {}
+    speaker_enum = speaker_type.get("enum", []) if isinstance(speaker_type, dict) else []
+    if "/generate" in named and "reference" in speaker_enum:
+        return "v5"
+
+    endpoint = named.get("/_run_generation", {})
+    parameters = endpoint.get("parameters", []) if isinstance(endpoint, dict) else []
+    param_names = [p.get("parameter_name") or p.get("label", "") for p in parameters if isinstance(p, dict)]
+    if "/_run_generation" in named and _tts_reference_is_multiple(info):
+        return "v4"
+    return "v3" if "t_schedule_mode" in param_names else "v2"
 
 
 def detect_tts_version(client) -> str:
     """Gradio APIの互換プロファイルを検出する。ロード中のモデル世代とは別。"""
     try:
-        named = client._info.get("named_endpoints", {})
-        run_gen = named.get("/_run_generation", {})
-        params_list = run_gen.get("parameters", []) if isinstance(run_gen, dict) else []
-        param_names = [p.get("parameter_name") or p.get("label", "") for p in params_list]
-        version = "v4" if _tts_reference_is_multiple(client) else "v3" if "t_schedule_mode" in param_names else "v2"
+        version = _tts_profile_from_info(client._info)
         print(f"[TTS] API version detected: {version}")
         return version
     except Exception as e:
@@ -384,14 +493,17 @@ def detect_tts_version(client) -> str:
 
 
 def detect_speaker_embedding_support(client) -> bool:
-    """接続中のTTSサーバーがSpeaker Embeddingに対応しているか検出する。
-    /_run_generation に uploaded_speaker_embedding パラメータがあれば対応。"""
+    """接続中のTTSサーバーがSpeaker Embeddingに対応しているか検出する。"""
     try:
-        named = client._info.get("named_endpoints", {})
-        run_gen = named.get("/_run_generation", {})
-        params_list = run_gen.get("parameters", []) if isinstance(run_gen, dict) else []
-        param_names = [p.get("parameter_name") or p.get("label", "") for p in params_list]
-        supported = "uploaded_speaker_embedding" in param_names
+        info = client if isinstance(client, dict) else client._info
+        if _tts_profile_from_info(info) == "v5":
+            supported = False
+        else:
+            named = info.get("named_endpoints", {})
+            run_gen = named.get("/_run_generation", {})
+            params_list = run_gen.get("parameters", []) if isinstance(run_gen, dict) else []
+            param_names = [p.get("parameter_name") or p.get("label", "") for p in params_list]
+            supported = "uploaded_speaker_embedding" in param_names
         print(f"[TTS] Speaker Embedding support: {supported}")
         return supported
     except Exception as e:
@@ -400,20 +512,22 @@ def detect_speaker_embedding_support(client) -> bool:
 
 
 def _refresh_embedding_support() -> None:
-    """キャラクター選択の都度 TTSサーバーに直接問い合わせて
-    tts_supports_embedding を更新する。
-    Gradio クライアントを再初期化せずに済む軽量な HTTP リクエスト。
-    サーバーが応答しない場合は既存の値を維持する。"""
-    global tts_supports_embedding
+    """接続先のAPI形式とSpeaker Embedding対応を再確認する。"""
+    global tts_client, tts_api_version, tts_supports_embedding
     try:
         url = TTS_API_URL.rstrip('/') + '/gradio_api/info'
         req = _urllib_req.Request(url)
         with _urllib_req.urlopen(req, timeout=3) as resp:
             info = json.loads(resp.read())
-        run_gen    = info.get("named_endpoints", {}).get("/_run_generation", {})
-        params     = run_gen.get("parameters", []) if isinstance(run_gen, dict) else []
-        names      = [p.get("parameter_name") or p.get("label", "") for p in params]
-        tts_supports_embedding = "uploaded_speaker_embedding" in names
+        detected_version = _tts_profile_from_info(info)
+        configured = load_settings().get("tts_api_version", "auto")
+        new_version = configured if configured in DEFAULT_TTS_CONFIG else detected_version
+        new_support = False if new_version == "v5" else detect_speaker_embedding_support(info)
+        if new_version != tts_api_version and tts_client is not None:
+            tts_client = None
+        tts_api_version = new_version
+        tts_supports_embedding = new_support
+        print(f"[TTS] API version (refreshed): {tts_api_version}")
         print(f"[TTS] Speaker Embedding support (refreshed): {tts_supports_embedding}")
     except Exception as e:
         print(f"[TTS] Embedding support refresh failed, keeping current value ({tts_supports_embedding}): {e}")
@@ -1686,10 +1800,15 @@ def _handle_file_with_retry(file_path: str, label: str):
 
 def _tts_reference_is_multiple(client) -> bool:
     """Inspect only the reference input's schema, independently of model generation."""
-    info = getattr(client, "_info", {})
+    info = client if isinstance(client, dict) else getattr(client, "_info", {})
     if not isinstance(info, dict):
         return False
-    endpoint = info.get("named_endpoints", {}).get("/_run_generation", {})
+    named = info.get("named_endpoints", {})
+    if not isinstance(named, dict):
+        return False
+    if "/generate" in named and "/_run_generation" not in named:
+        return True
+    endpoint = named.get("/_run_generation", {})
     parameters = endpoint.get("parameters", []) if isinstance(endpoint, dict) else []
     parameter = next((item for item in parameters if item.get("parameter_name") == "uploaded_audio"), {})
     root = parameter.get("type", {})
@@ -1742,68 +1861,115 @@ def generate_and_encode_tts(text, voice_path, embedding_path=None, seed_override
     with tts_generate_lock:
         try:
             settings = load_settings()
-            prefer_embedding = settings.get("prefer_speaker_embedding", True)
-            # Embeddingを使うか判定: API対応 かつ Embeddingあり かつ (優先設定ON または 音声なし)
-            use_embedding = (
-                tts_supports_embedding
-                and embedding_path is not None
-                and (prefer_embedding or voice_path is None)
-            )
-
-            print(f"[TTS] generate start: use_embedding={use_embedding} voice_path={voice_path!r} text={text[:20]!r}")
             ver_key = tts_api_version if tts_api_version in DEFAULT_TTS_CONFIG else "v2"
-            send_keys = {"v2": _TTS_V2_SEND_KEYS, "v3": _TTS_V3_SEND_KEYS, "v4": _TTS_V4_SEND_KEYS}[ver_key]
-            ver_cfg   = TTS_CONFIG.get(ver_key, {})
-            filtered_config = {k: v for k, v in ver_cfg.items() if k in send_keys}
-            checkpoint = ver_cfg.get(f"checkpoint_{ver_key}", "")
-            if ver_key != "v4" or checkpoint:
-                filtered_config["checkpoint"] = checkpoint
-            if ver_key == "v4":
-                # Textbox steps accept blank for model-specific defaults, including MF.
-                steps = filtered_config.get("num_steps", "")
-                filtered_config["num_steps"] = "" if steps is None else str(steps)
-                endpoint = tts._info.get("named_endpoints", {}).get("/_run_generation", {})
-                supported = {p.get("parameter_name") for p in endpoint.get("parameters", [])}
-                filtered_config = {k: v for k, v in filtered_config.items() if k in supported}
+            if ver_key == "v5":
+                ver_cfg = TTS_CONFIG.get("v5", {})
+                multiple_references = _tts_reference_is_multiple(tts)
+                uploaded_references = []
+                if voice_path:
+                    reference_paths = _tts_reference_paths(voice_path, multiple=multiple_references)
+                    if multiple_references and len(reference_paths) > 1 and not settings.get("v4_include_legacy_reference", False):
+                        reference_paths = reference_paths[1:]
+                    for reference_path in reference_paths:
+                        if not os.path.isfile(reference_path):
+                            print(f"[TTS] WARNING: リファレンス音声が見つかりません: {reference_path}")
+                            continue
+                        reference = _handle_file_with_retry(reference_path, "audio")
+                        if reference is None:
+                            print(f"[TTS] WARNING: リファレンス音声の読み込みに失敗。スキップします: {reference_path}")
+                        else:
+                            uploaded_references.append(reference)
 
-            uploaded_audio = None
-            uploaded_embedding = None
+                values = {
+                    "text": text,
+                    "speaker_source": "reference" if uploaded_references else "none",
+                    "ref_wavs": uploaded_references if uploaded_references else None,
+                    "ref_embed": None,
+                    "num_candidates": 1,
+                    "style_caption": ver_cfg.get("style_caption", ""),
+                }
+                checkpoint = ver_cfg.get("checkpoint_v5")
+                if checkpoint not in (None, ""):
+                    values["checkpoint"] = checkpoint
+                steps = ver_cfg.get("num_steps")
+                if steps not in (None, ""):
+                    values["num_steps"] = str(steps)
+                if seed_override is not None:
+                    values["seed"] = str(seed_override)
+                elif ver_cfg.get("seed_raw") not in (None, ""):
+                    values["seed"] = str(ver_cfg["seed_raw"])
+                for key in ("duration_scale", "t_schedule_mode", "sway_coeff"):
+                    value = ver_cfg.get(key)
+                    if value not in (None, ""):
+                        values[key] = value
+                for key in ("cfg_scale_text", "cfg_scale_tag", "cfg_scale_speaker", "cfg_scale_style"):
+                    value = ver_cfg.get(key)
+                    if value not in (None, ""):
+                        values[key] = float(value)
+                predict_kwargs = _v5_build_kwargs(_v5_params(tts._info), values)
+                result = tts.predict(**predict_kwargs, api_name="/generate")
+            else:
+                prefer_embedding = settings.get("prefer_speaker_embedding", True)
+                # Embeddingを使うか判定: API対応 かつ Embeddingあり かつ (優先設定ON または 音声なし)
+                use_embedding = (
+                    tts_supports_embedding
+                    and embedding_path is not None
+                    and (prefer_embedding or voice_path is None)
+                )
 
-            if use_embedding:
-                if not os.path.exists(embedding_path):
-                    print(f"[TTS] WARNING: embedding_path が見つかりません: {embedding_path}")
-                    use_embedding = False
-                else:
-                    uploaded_embedding = _handle_file_with_retry(embedding_path, "embedding")
-                    if uploaded_embedding is None:
-                        print(f"[TTS] WARNING: Embedding読み込み失敗。音声ファイルにフォールバック: {embedding_path}")
+                print(f"[TTS] generate start: use_embedding={use_embedding} voice_path={voice_path!r} text={text[:20]!r}")
+                send_keys = {"v2": _TTS_V2_SEND_KEYS, "v3": _TTS_V3_SEND_KEYS, "v4": _TTS_V4_SEND_KEYS}[ver_key]
+                ver_cfg   = TTS_CONFIG.get(ver_key, {})
+                filtered_config = {k: v for k, v in ver_cfg.items() if k in send_keys}
+                checkpoint = ver_cfg.get(f"checkpoint_{ver_key}", "")
+                if ver_key != "v4" or checkpoint:
+                    filtered_config["checkpoint"] = checkpoint
+                if ver_key == "v4":
+                    # Textbox steps accept blank for model-specific defaults, including MF.
+                    steps = filtered_config.get("num_steps", "")
+                    filtered_config["num_steps"] = "" if steps is None else str(steps)
+                    endpoint = tts._info.get("named_endpoints", {}).get("/_run_generation", {})
+                    supported = {p.get("parameter_name") for p in endpoint.get("parameters", [])}
+                    filtered_config = {k: v for k, v in filtered_config.items() if k in supported}
+
+                uploaded_audio = None
+                uploaded_embedding = None
+
+                if use_embedding:
+                    if not os.path.exists(embedding_path):
+                        print(f"[TTS] WARNING: embedding_path が見つかりません: {embedding_path}")
                         use_embedding = False
-
-            multiple_references = _tts_reference_is_multiple(tts)
-            uploaded_references = []
-            if not use_embedding and voice_path:
-                reference_paths = _tts_reference_paths(voice_path, multiple=multiple_references)
-                if multiple_references and len(reference_paths) > 1 and not settings.get("v4_include_legacy_reference", False):
-                    reference_paths = reference_paths[1:]
-                for reference_path in reference_paths:
-                    if not os.path.isfile(reference_path):
-                        print(f"[TTS] WARNING: リファレンス音声が見つかりません: {reference_path}")
-                        continue
-                    reference = _handle_file_with_retry(reference_path, "audio")
-                    if reference is None:
-                        print(f"[TTS] WARNING: リファレンス音声の読み込みに失敗。スキップします: {reference_path}")
                     else:
-                        uploaded_references.append(reference)
+                        uploaded_embedding = _handle_file_with_retry(embedding_path, "embedding")
+                        if uploaded_embedding is None:
+                            print(f"[TTS] WARNING: Embedding読み込み失敗。音声ファイルにフォールバック: {embedding_path}")
+                            use_embedding = False
 
-            uploaded_audio = uploaded_references if multiple_references else next(iter(uploaded_references), None)
-            predict_kwargs = {**filtered_config, "text": text, "api_name": "/_run_generation",
-                              "uploaded_audio": uploaded_audio}
-            if tts_supports_embedding:
-                predict_kwargs["uploaded_speaker_embedding"] = uploaded_embedding
-            if seed_override is not None:
-                # 声づくりの会話テスト用。聞き比べのためseedだけ固定する（通常の会話では使わない）
-                predict_kwargs["seed_raw"] = str(seed_override)
-            result = tts.predict(**predict_kwargs)
+                multiple_references = _tts_reference_is_multiple(tts)
+                uploaded_references = []
+                if not use_embedding and voice_path:
+                    reference_paths = _tts_reference_paths(voice_path, multiple=multiple_references)
+                    if multiple_references and len(reference_paths) > 1 and not settings.get("v4_include_legacy_reference", False):
+                        reference_paths = reference_paths[1:]
+                    for reference_path in reference_paths:
+                        if not os.path.isfile(reference_path):
+                            print(f"[TTS] WARNING: リファレンス音声が見つかりません: {reference_path}")
+                            continue
+                        reference = _handle_file_with_retry(reference_path, "audio")
+                        if reference is None:
+                            print(f"[TTS] WARNING: リファレンス音声の読み込みに失敗。スキップします: {reference_path}")
+                        else:
+                            uploaded_references.append(reference)
+
+                uploaded_audio = uploaded_references if multiple_references else next(iter(uploaded_references), None)
+                predict_kwargs = {**filtered_config, "text": text, "api_name": "/_run_generation",
+                                  "uploaded_audio": uploaded_audio}
+                if tts_supports_embedding:
+                    predict_kwargs["uploaded_speaker_embedding"] = uploaded_embedding
+                if seed_override is not None:
+                    # 声づくりの会話テスト用。聞き比べのためseedだけ固定する（通常の会話では使わない）
+                    predict_kwargs["seed_raw"] = str(seed_override)
+                result = tts.predict(**predict_kwargs)
 
             res_data = result[0]
             gen_path = res_data["value"] if isinstance(res_data, dict) and "value" in res_data else res_data
@@ -2871,7 +3037,7 @@ def get_prompt(filename: str):
 
 @app.get("/tts_config")
 def get_tts_config_api(version: str = ""):
-    """TTS詳細設定を返す。version="v2"|"v3"|"v4" で指定（省略時は全体）"""
+    """TTS詳細設定を返す。version="v2"|"v3"|"v4"|"v5" で指定（省略時は全体）"""
     cfg = load_tts_config()
     if version in DEFAULT_TTS_CONFIG:
         return JSONResponse(cfg.get(version, {}))
@@ -2887,10 +3053,10 @@ def _validate_tts_config_patch(version: str, patch: dict) -> dict:
         raise HTTPException(422, "Checkpoint must be a string")
     if "num_steps" in patch:
         steps = patch["num_steps"]
-        if steps == "" and version == "v4":
+        if steps == "" and version in {"v4", "v5"}:
             pass
         elif isinstance(steps, bool) or not re.fullmatch(r"[1-9]\d*", str(steps)):
-            raise HTTPException(422, "Steps must be a positive integer (or blank for v4)")
+            raise HTTPException(422, "Steps must be a positive integer (or blank for v4 or v5)")
         else:
             patch["num_steps"] = int(steps)
     if "t_schedule_mode" in patch and patch["t_schedule_mode"] not in ("linear", "sway"):
@@ -3721,13 +3887,47 @@ def voice_design_status():
     global vd_client
     with vd_generate_lock:
         try:
-            params = _vd_endpoint_params(get_vd_client(refresh=True))
+            client = get_vd_client(refresh=True)
+            info = getattr(client, "_info", {})
+            if _tts_profile_from_info(info) == "v5":
+                params = _v5_params(info)
+                if _v5_param_name(params, "voice_caption") is None:
+                    return {"available": False, "url": VD_API_URL,
+                            "reason": "接続先のIrodori-TTS v5にVoice captionの入力が見つかりません。"}
+                model_name = _v5_param_name(params, "checkpoint")
+                model_param = next((p for p in params if p.get("parameter_name") == model_name), {})
+                mapping = (
+                    ("checkpoint", "checkpoint"),
+                    ("num_steps", "num_steps"),
+                    ("t_schedule_mode", "t_schedule_mode"),
+                    ("sway_coeff", "sway_coeff"),
+                    ("cfg_scale_text", "cfg_scale_text"),
+                    ("cfg_scale_caption", "cfg_scale_voice"),
+                    ("duration_scale", "duration_scale"),
+                )
+                defaults = {}
+                supports = []
+                for output_key, input_key in mapping:
+                    parameter_name = _v5_param_name(params, input_key)
+                    if parameter_name:
+                        parameter = next((p for p in params if p.get("parameter_name") == parameter_name), {})
+                        defaults[output_key] = parameter.get("parameter_default")
+                        supports.append(output_key)
+                return {
+                    "available": True,
+                    "url": VD_API_URL,
+                    "model": str(model_param.get("parameter_default") or ""),
+                    "defaults": defaults,
+                    "supports": sorted(supports),
+                    "profile": "v5",
+                }
+            params = _vd_endpoint_params(client)
         except Exception as e:
             vd_client = None
             print(f"[VoiceDesign] 接続に失敗しました: {e}")
             return {"available": False, "url": VD_API_URL,
                     "reason": f"VoiceDesign用サーバーに接続できません（{VD_API_URL}）。"
-                              "gradio_app_voicedesign.py が起動しているか、環境設定の接続先を確認してください。"}
+                              "VoiceDesign用のIrodori-TTS（v4系は gradio_app_voicedesign.py、v5 は gradio_app.py）が起動しているか、環境設定の接続先を確認してください。"}
     reason = _vd_unavailable_reason(params)
     if reason:
         return {"available": False, "url": VD_API_URL, "reason": reason}
@@ -3763,34 +3963,62 @@ def voice_design_generate(data: dict = Body(...)):
     with vd_generate_lock:
         try:
             vd = get_vd_client()
-            params = _vd_endpoint_params(vd)
         except Exception as e:
             vd_client = None
             print(f"[VoiceDesign] 接続に失敗しました: {e}")
             raise HTTPException(503, f"VoiceDesign用サーバーに接続できません（{VD_API_URL}）")
-        reason = _vd_unavailable_reason(params)
-        if reason:
-            raise HTTPException(503, reason)
+        info = getattr(vd, "_info", {})
+        if _tts_profile_from_info(info) == "v5":
+            params = _v5_params(info)
+            if _v5_param_name(params, "voice_caption") is None:
+                raise HTTPException(503, "接続先のIrodori-TTS v5にVoice captionの入力が見つかりません。")
+            values = {
+                "text": text,
+                "speaker_source": "voice_caption" if caption else "none",
+                "voice_caption": caption,
+                "ref_wavs": None,
+                "ref_embed": None,
+                "num_candidates": 1,
+                "seed": str(seed),
+                "t_schedule_mode": generation["t_schedule_mode"],
+                "sway_coeff": generation["sway_coeff"],
+                "cfg_scale_text": generation["cfg_scale_text"],
+                "cfg_scale_voice": generation["cfg_scale_caption"],
+                "duration_scale": generation["duration_scale"],
+            }
+            if generation["num_steps"] is not None:
+                values["num_steps"] = str(generation["num_steps"])
+            checkpoint = TTS_CONFIG.get("v5", {}).get("checkpoint_v5")
+            if checkpoint not in (None, ""):
+                values["checkpoint"] = checkpoint
+            kwargs = _v5_build_kwargs(params, values)
+            api_name = "/generate"
+        else:
+            params = _vd_endpoint_params(vd)
+            reason = _vd_unavailable_reason(params)
+            if reason:
+                raise HTTPException(503, reason)
+            steps = generation["num_steps"]
+            kwargs = {
+                "text":              text,
+                "caption":           caption,
+                "ref_wavs":          [],          # 参照音声は使わない（直接生成のみ）
+                "num_candidates":    1,
+                "seed_raw":          str(seed),
+                "num_steps":         "" if steps is None else str(steps),
+                "t_schedule_mode":   generation["t_schedule_mode"],
+                "sway_coeff":        generation["sway_coeff"],
+                "cfg_scale_text":    generation["cfg_scale_text"],
+                "cfg_scale_caption": generation["cfg_scale_caption"],
+                "duration_scale":    generation["duration_scale"],
+            }
+            kwargs = {k: v for k, v in kwargs.items() if k in params}
+            api_name = VD_ENDPOINT
 
-        steps = generation["num_steps"]
-        kwargs = {
-            "text":              text,
-            "caption":           caption,
-            "ref_wavs":          [],          # 参照音声は使わない（直接生成のみ）
-            "num_candidates":    1,
-            "seed_raw":          str(seed),
-            "num_steps":         "" if steps is None else str(steps),
-            "t_schedule_mode":   generation["t_schedule_mode"],
-            "sway_coeff":        generation["sway_coeff"],
-            "cfg_scale_text":    generation["cfg_scale_text"],
-            "cfg_scale_caption": generation["cfg_scale_caption"],
-            "duration_scale":    generation["duration_scale"],
-        }
-        kwargs = {k: v for k, v in kwargs.items() if k in params}
-        print(f"[VoiceDesign] generate start: seed={seed} steps={steps} "
+        print(f"[VoiceDesign] generate start: seed={seed} steps={generation['num_steps']} "
               f"schedule={generation['t_schedule_mode']} text={text[:20]!r}")
         try:
-            result = vd.predict(**kwargs, api_name=VD_ENDPOINT)
+            result = vd.predict(**kwargs, api_name=api_name)
         except Exception as e:
             print(f"[VoiceDesign] 生成に失敗しました: {e}")
             raise HTTPException(502, f"音声の生成に失敗しました: {str(e)[:300]}")
@@ -3838,7 +4066,12 @@ def voice_design_unload():
     """VoiceDesign側のモデルをメモリから解放する（声づくり画面を閉じたときに呼ぶ）。"""
     try:
         with vd_generate_lock:
-            get_vd_client().predict(api_name="/_clear_runtime_cache")
+            vd = get_vd_client()
+            is_v5 = _tts_profile_from_info(getattr(vd, "_info", {})) == "v5"
+            if is_v5 and VD_API_URL.rstrip("/") == TTS_API_URL.rstrip("/"):
+                return {"ok": True, "skipped": True}
+            api_name = "/unload_model" if is_v5 else "/_clear_runtime_cache"
+            vd.predict(api_name=api_name)
         print("[VoiceDesign] モデルをアンロードしました")
         return {"ok": True}
     except Exception as e:

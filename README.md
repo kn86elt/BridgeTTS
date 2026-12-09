@@ -80,6 +80,14 @@ uv run python gradio_app.py --server-name 0.0.0.0 --server-port 7860
 
 この場合のポートは `7860` です。
 
+**Irodori-TTS v5：** v5 は同じ `gradio_app.py` で会話の音声合成とボイスデザインを利用できます。
+
+```bash
+uv run --no-sync python gradio_app.py --server-name 0.0.0.0 --server-port 7860
+```
+
+接続後の最初の生成は、モデルの読み込みで数分かかることがあります。v5 の `gradio_app.py` は生成した WAV をサーバー側の `gradio_outputs/` に残します。
+
 > **GPU が使われず CPU 推論になってしまう場合：** 以下のように `--extra cu128` を付けて起動してください（CUDA 12.8 環境向け。`cu118` など他の CUDA バージョンの場合は適宜変更）。
 >
 > ```bash
@@ -88,7 +96,7 @@ uv run python gradio_app.py --server-name 0.0.0.0 --server-port 7860
 
 **「ボイスデザイン」を使う場合（任意）**
 
-会話用とは別に、caption（声の説明文）の入力に対応した VoiceDesign 用アプリを起動します。Irodori-TTS v4 / v4.1 が必要です。
+v4 / v4.1 では、会話用とは別に caption（声の説明文）の入力に対応した VoiceDesign 用アプリを起動します。Irodori-TTS v5 では、会話用と同じ `gradio_app.py` を使えます。
 
 ```bash
 uv run python gradio_app_voicedesign.py --server-name 0.0.0.0 --server-port 7861
@@ -174,6 +182,8 @@ git pull
 - `.png` などの画像（任意） — アイコン画像。
 
 **Speaker Embedding** を使用する場合は、`<キャラクター名>.speaker.safetensors` を同じフォルダに置いてください。リファレンス音声と Embedding の両方がある場合の優先順位は環境設定から選択できます（デフォルト: Embedding 優先）。
+
+v5 接続時は今のところ Speaker Embedding を使わず、参照音声があればそれを使い、なければ声の指定なしで生成します。
 
 以下のいずれかの形式に対応しています。
 
@@ -439,8 +449,8 @@ ON の間の会話はキャラクターの記憶に追加されません（そ�
 
 **必要なもの**
 
-- Irodori-TTS v4 / v4.1 の VoiceDesign 用アプリ（`gradio_app_voicedesign.py`）。起動方法は「[Irodori-TTS（音声合成サーバー）](#irodori-tts音声合成サーバー)」を参照してください。会話用の `gradio_app.py` には caption の入力がないため、この機能には使えません。
-- 環境設定の TTS サーバ設定にある **「ボイスデザイン（VoiceDesign）用の接続先」** に、そのアプリのホストとポートを指定します（既定: `localhost:7861`）。
+- Irodori-TTS v4 / v4.1 の VoiceDesign 用アプリ（`gradio_app_voicedesign.py`）、または v5 の `gradio_app.py`。起動方法は「[Irodori-TTS（音声合成サーバー）](#irodori-tts音声合成サーバー)」を参照してください。
+- 環境設定の TTS サーバ設定にある **「ボイスデザイン（VoiceDesign）用の接続先」** に、使用するアプリのホストとポートを指定します（既定: `localhost:7861`）。v5 で会話用と同じサーバーを使う場合は、会話用 TTS と同じ URL を指定します。
 - 画面の上部に接続状態と使用モデルが表示されます。利用できない場合は、その理由が表示されます。
 
 **使い方**
@@ -506,12 +516,31 @@ v4/v4.1ではサーバー既定、Small、Small MeanFlow、Anime（phasefield-au
 | `checkpoint_v3` | v3 接続時に使用するチェックポイント。HF リポジトリ ID またはローカルパス（後述） |
 | `checkpoint_v2` | v2 接続時に使用するチェックポイント。同上 |
 | `checkpoint_v4` | v4/v4.1 標準Gradio接続時のチェックポイント。空欄なら接続先APIの既定値を使用 |
+| `checkpoint_v5` | v5 接続時のチェックポイント。空欄なら v5 サーバー既定モデルを使用 |
 | `num_steps` | 生成ステップ数。下げると速くなるが品質が落ちる（推奨: 10〜20） |
 | `model_precision` / `codec_precision` | `fp32` または `bf16`。RTX 3000 以降なら `bf16` で高速化可能 |
 | `cfg_scale_text` | テキスト追従の強さ |
 | `cfg_scale_speaker` | 話者音声への追従の強さ |
 
-**ローカルモデルの使用：** `checkpoint_v2` / `checkpoint_v3` / `checkpoint_v4` には HuggingFace リポジトリ ID（例: `Aratako/Irodori-TTS-500M-v3`）のほか、Irodori-TTS サーバ側に保存済みのモデルファイルへのローカルパスを指定できます。`.pt` または `.safetensors` で終わるパスがローカルファイルとして扱われます。
+**v5：** v5 用のモデルを選びます。`checkpoint_v5` が空欄ならサーバー既定の `Aratako/Irodori-TTS-v5-Small` を使います。`num_steps`、`seed_raw`、`cfg_scale_text`、`cfg_scale_tag`、`cfg_scale_speaker`、`cfg_scale_style` が空欄なら送信せず、サーバー既定値を使います。`duration_scale`、`t_schedule_mode`、`sway_coeff`、`style_caption` は設定値を使います。
+
+```json
+"v5": {
+  "checkpoint_v5": "",
+  "num_steps": "",
+  "seed_raw": "",
+  "duration_scale": 1.0,
+  "t_schedule_mode": "linear",
+  "sway_coeff": -1.0,
+  "cfg_scale_text": "",
+  "cfg_scale_tag": "",
+  "cfg_scale_speaker": "",
+  "cfg_scale_style": "",
+  "style_caption": ""
+}
+```
+
+**ローカルモデルの使用：** `checkpoint_v2` / `checkpoint_v3` / `checkpoint_v4` / `checkpoint_v5` には HuggingFace リポジトリ ID（例: `Aratako/Irodori-TTS-500M-v3`）のほか、Irodori-TTS サーバ側に保存済みのモデルファイルへのローカルパスを指定できます。`.pt` または `.safetensors` で終わるパスがローカルファイルとして扱われます。
 
 ```json
 "checkpoint_v3": "C:\\models\\Irodori-TTS-500M-v3\\model.safetensors"
@@ -582,7 +611,7 @@ set LLM_API_URL=http://localhost:1234/v1
 set TTS_API_URL=http://localhost:7860/
 ```
 
-**Irodori-TTS API形式**：環境設定から **自動検出 / v4 / v3 / v2** を選択できます。「自動検出」（デフォルト）では参照音声の複数入力とAPI引数を確認して互換プロファイルを判定します。この表示はロード中のモデル世代そのものを保証しません。v4/v4.1は独立した `v4` 設定を使用し、v3用チェックポイントやステップ数を流用しません。手動固定も可能です。
+**Irodori-TTS API形式**：環境設定から **自動検出 / v5 / v4 / v3 / v2** を選択できます。「自動検出」（デフォルト）では接続先の API 定義を確認して互換プロファイルを判定します。この表示はロード中のモデル世代そのものを保証しません。v4/v4.1 は独立した `v4` 設定を、v5 は独立した `v5` 設定を使用します。手動固定も可能です。
 
 **ボイスデザイン（VoiceDesign）用の接続先**：「[ボイスデザイン](#ボイスデザインvoicedesign)」で使う VoiceDesign 用アプリのホストとポートを指定します（既定: `localhost:7861`）。会話用の TTS サーバとは別の設定です。
 
@@ -643,6 +672,7 @@ set CHAR_DIR=C:\path\to\your-characters
 | キャラクターが表示されない | `characters/` フォルダに `.txt` ファイルがあるか確認 |
 | 音声が再生されない（iPhone） | 画面を一度タップしてから送信する（iOS のオーディオポリシーによる制限） |
 | TTS サーバーに繋がらない | Irodori-TTS が起動しているか・ポート番号が合っているか確認 |
+| v5 に接続した直後、音声が出るまで数分かかる | 初回生成では v5 サーバーがモデルを読み込みます。読み込みが終わるまで待ってください |
 | LLM が応答しない | LM Studio でモデルが読み込まれているか確認 |
 | 応答や音声の生成が始まるまで毎回数秒かかる | 環境設定の「接続先の localhost を 127.0.0.1 に読み替える」が ON になっているか確認（Windows では localhost への接続が1回ごとに約2秒遅れることがあります） |
 | 更新後に LLM / TTS サーバーへ繋がらなくなった | サーバーが IPv6 だけで待ち受けている場合は、環境設定の「接続先の localhost を 127.0.0.1 に読み替える」を OFF にする |

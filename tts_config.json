@@ -49,5 +49,18 @@
     "seed_raw": "",
     "seconds_raw": "",
     "duration_scale": 1.0
+  },
+  "v5": {
+    "checkpoint_v5": "",
+    "num_steps": "",
+    "seed_raw": "",
+    "duration_scale": 1.0,
+    "t_schedule_mode": "linear",
+    "sway_coeff": -1.0,
+    "cfg_scale_text": "",
+    "cfg_scale_tag": "",
+    "cfg_scale_speaker": "",
+    "cfg_scale_style": "",
+    "style_caption": ""
   }
 }
